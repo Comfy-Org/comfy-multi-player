@@ -7,6 +7,17 @@ this package uses semantic versioning.
 
 ## Unreleased
 
+## 0.3.15 - 2026-12-05
+
+### Added
+
+- Export `catalogPlacesDynamicName` from the package entry point (#306).
+  For occurrence 0, it checks names declared by any DynamicCombo option or
+  DynamicGroup field in the pinned catalog, independent of the selected option
+  and current group row count. The applier also checks the node's current
+  widget order. The wire format, operation kinds and schema version stay
+  unchanged.
+
 ## 0.3.14 - 2026-11-19
 
 A Lamport floor fix (#300). No wire key, op kind or schema version changes.
