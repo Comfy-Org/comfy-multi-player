@@ -7,6 +7,15 @@ this package uses semantic versioning.
 
 ## Unreleased
 
+## 0.3.15 - 2026-12-05
+
+### Added
+
+- Export `catalogPlacesDynamicName` from the package entry point so consumers
+  can validate names against the active DynamicCombo and DynamicGroup layout
+  with the same check as the applier (#306). The wire format, operation kinds
+  and schema version stay unchanged.
+
 ## 0.3.14 - 2026-11-19
 
 A Lamport floor fix (#300). No wire key, op kind or schema version changes.
