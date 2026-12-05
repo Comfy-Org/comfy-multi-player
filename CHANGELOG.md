@@ -11,10 +11,12 @@ this package uses semantic versioning.
 
 ### Added
 
-- Export `catalogPlacesDynamicName` from the package entry point so consumers
-  can validate names against the active DynamicCombo and DynamicGroup layout
-  with the same check as the applier (#306). The wire format, operation kinds
-  and schema version stay unchanged.
+- Export `catalogPlacesDynamicName` from the package entry point (#306).
+  For occurrence 0, it checks names declared by any DynamicCombo option or
+  DynamicGroup field in the pinned catalog, independent of the selected option
+  and current group row count. The applier also checks the node's current
+  widget order. The wire format, operation kinds and schema version stay
+  unchanged.
 
 ## 0.3.14 - 2026-11-19
 
