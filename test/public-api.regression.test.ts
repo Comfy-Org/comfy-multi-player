@@ -25,6 +25,8 @@ const SANCTIONED_DOC_EXPORTS: readonly string[] = [
   "linksMap",
   "OPAQUE_WIDGETS_KEY",
   "encodingLosses",
+  "overflowWidgetName",
+  "parseOverflowWidgetName",
 ];
 
 describe("public API", () => {

@@ -43,6 +43,7 @@
  *    `hasNode`, `hasAppliedOp`, `appliedOpIds`, `readApplied`, `readStamps`) for
  *    consumers
  *    that do not need ADR-DISTRIBUTION-0004's live follower handles — see src/read.ts;
+ *  - ADR-API-0023 widget-identity and placeability questions;
  *  - operation, workflow, catalog, and result types.
  *
  * Every other Y.Doc layout and low-level mutation helper is deliberately
@@ -94,6 +95,14 @@ export {
   type WidgetFormShape,
   type WidgetValuesForm,
 } from "./widget-form.js";
+/** ADR-API-0023: read-only widget-identity and placeability questions shared with host guards. */
+export { catalogPlacesDynamicName } from "./dynamic-combos.js";
+export { overflowWidgetName, parseOverflowWidgetName } from "./doc.js";
+export {
+  widgetIdentityFromStorageKey,
+  widgetStorageKey,
+  type WidgetIdentity,
+} from "./widget-identity.js";
 export { applyOps, inspectOps } from "./applier.js";
 export { project } from "./project.js";
 export { mint } from "./mint.js";

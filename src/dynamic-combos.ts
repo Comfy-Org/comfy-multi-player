@@ -49,6 +49,16 @@ export function optionOwnedWidgets(entry: WidgetCatalogEntry | undefined): Set<s
   return owned;
 }
 
+/** Whether the pinned `entry` can place `name` through a dynamic layout, whatever the node's current values.
+ * Occurrence 0 only; see ADR-API-0023. */
+export function catalogPlacesDynamicName(
+  entry: WidgetCatalogEntry | undefined,
+  name: string,
+  occurrence = 0,
+): boolean {
+  return occurrence === 0 && (optionOwnedWidgets(entry).has(name) || isDynamicGroupField(entry, name));
+}
+
 /**
  * The option a selector value picks: the catalog default when the node holds
  * no value yet (a fresh node), `undefined` for a value no option has — which,
