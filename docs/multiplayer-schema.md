@@ -72,7 +72,10 @@ Schema v3 adds `__link_state` as the accepted first-class storage boundary for
 durable link intent. `mint()` seeds one versioned `authority: "imported"`
 descriptor per coherent six-field link tuple. It retains the complete tuple and
 the complete persisted destination-slot object, classifying it as concrete,
-promoted (by full definition input name), or autogrow (by `grow_id`). Readers
+promoted (by full definition input name), or autogrow (by `grow_id`). A
+dangling tuple is kept verbatim with no descriptor: one whose endpoint node is
+absent, or whose source or destination id is null or otherwise not a non-empty
+string or safe integer, since no node can carry that id. Readers
 fail closed on unknown descriptor versions or kinds. A successful `connect`
 replaces that baseline with an operation-owned descriptor carrying its A18
 stamp and authoritative concrete, full-name promoted, or autogrow destination

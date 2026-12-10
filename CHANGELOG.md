@@ -7,6 +7,16 @@ this package uses semantic versioning.
 
 ## Unreleased
 
+### Fixed
+
+- `mint()` no longer throws `link <id> destination node id must be a non-empty
+  string or safe integer` (or the source twin) on a canvas link whose endpoint
+  id is null or otherwise unusable. LiteGraph keeps such tuples, so one of them
+  failed every agent turn on that workflow. The tuple is preserved verbatim
+  without a `__link_state` descriptor, like a link whose endpoint node is
+  missing. An invalid link tuple id is still refused. No wire key, op kind or
+  schema version changes.
+
 ## 0.3.14 - 2026-11-19
 
 A Lamport floor fix (#300). No wire key, op kind or schema version changes.

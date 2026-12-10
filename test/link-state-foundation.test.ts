@@ -1,6 +1,6 @@
 import * as Y from "yjs";
 import { describe, expect, it } from "vitest";
-import { SCHEMA_VERSION, mint, readLinkState, type WorkflowJSON } from "../src/index.js";
+import { SCHEMA_VERSION, mint, project, readLinkState, type WorkflowJSON } from "../src/index.js";
 import { initDoc, linkStateMap } from "../src/doc.js";
 import { loadCatalog } from "./helpers.js";
 
@@ -70,11 +70,31 @@ describe("schema v5 retains first-class imported link state", () => {
 
   it.each([
     ["invalid tuple id", (value: WorkflowJSON) => { value.links[0] = [{ bad: true }, 1, 0, 2, 0, "IMAGE"]; }, /link tuple id must be/],
-    ["invalid endpoint id", (value: WorkflowJSON) => { value.links[0] = [10, null, 0, 2, 0, "IMAGE"]; }, /source node id must be/],
   ])("rejects %s", (_label, corrupt, error) => {
     const value = workflow();
     corrupt(value);
     expect(() => mint(value, catalog)).toThrow(error);
+  });
+
+  // BE-28695: a canvas link whose endpoint id is null/unusable failed every agent turn in Prepare.
+  // No node can carry such an id, so it is dangling like a missing endpoint node.
+  // Python twin: comfy-agent tests/doc_host/mp/test_mint_project.py.
+  it.each([
+    ["null destination", [10, 1, 0, null, 0, "IMAGE"]],
+    ["null destination and slot", [10, 1, 0, null, null, "IMAGE"]],
+    ["null source", [10, null, 0, 2, 0, "IMAGE"]],
+    ["empty-string destination", [10, 1, 0, "", 0, "IMAGE"]],
+    ["fractional destination", [10, 1, 0, 2.5, 0, "IMAGE"]],
+    ["object destination", [10, 1, 0, { id: 2 }, 0, "IMAGE"]],
+    ["boolean destination", [10, 1, 0, true, 0, "IMAGE"]],
+  ])("preserves a link with an invalid endpoint id (%s) and omits its descriptor", (_label, tuple) => {
+    const value = workflow();
+    value.links[0] = tuple as WorkflowJSON["links"][number];
+    const doc = mint(value, catalog);
+    expect(doc.getMap("links").get("10")).toEqual(tuple);
+    expect(readLinkState(doc)["10"]).toBeUndefined();
+    expect(readLinkState(doc)["11"]).toBeDefined();
+    expect(project(doc, catalog).links).toContainEqual(tuple);
   });
 
   it.each([
