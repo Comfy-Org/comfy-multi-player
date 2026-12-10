@@ -146,10 +146,20 @@ function mintWorkflowDefinitions(doc: Y.Doc, defsIn: unknown, catalog: WidgetCat
   }
 }
 
+function isNodeId(value: unknown): value is string | number {
+  return (typeof value === "string" && value.length > 0) ||
+    (typeof value === "number" && Number.isSafeInteger(value));
+}
+
 function nodeId(value: unknown, context: string): string | number {
-  if (typeof value === "string" && value.length > 0) return value;
-  if (typeof value === "number" && Number.isSafeInteger(value)) return value;
+  if (isNodeId(value)) return value;
   throw new TypeError(`mint: ${context} must be a non-empty string or safe integer`);
+}
+
+function assertTupleSlots(id: unknown, fromSlot: unknown, toSlot: unknown): void {
+  if (!Number.isSafeInteger(fromSlot) || (fromSlot as number) < 0 || !Number.isSafeInteger(toSlot) || (toSlot as number) < 0) {
+    throw new TypeError(`mint: link ${String(id)} tuple slots must be non-negative integers`);
+  }
 }
 
 function recordAt(value: unknown, index: number, context: string): Record<string, unknown> | null {
@@ -176,13 +186,13 @@ export function importedLinkState(raw: unknown, workflow: WorkflowJSON): Importe
   }
   const [id, fromNodeId, fromSlot, toNodeId, toSlot] = raw;
   const linkId = nodeId(id, "link tuple id");
-  const sourceId = nodeId(fromNodeId, `link ${String(linkId)} source node id`);
-  const targetId = nodeId(toNodeId, `link ${String(linkId)} destination node id`);
-  if (!Number.isSafeInteger(fromSlot) || (fromSlot as number) < 0 || !Number.isSafeInteger(toSlot) || (toSlot as number) < 0) {
-    throw new TypeError(`mint: link ${String(id)} tuple slots must be non-negative integers`);
-  }
-  const source = retainedNode(workflow, sourceId);
-  const target = retainedNode(workflow, targetId);
+  // LiteGraph keeps a tuple whose endpoint id is null or otherwise unusable
+  // (BE-28695). No node can match such an id, so it is the same dangling
+  // case as a missing endpoint node below: preserve it, omit __link_state.
+  if (!isNodeId(fromNodeId) || !isNodeId(toNodeId)) return null;
+  assertTupleSlots(id, fromSlot, toSlot);
+  const source = retainedNode(workflow, fromNodeId);
+  const target = retainedNode(workflow, toNodeId);
   // Existing workflow JSON can carry a dangling tuple while a save is in
   // progress or after an older producer incompletely scrubbed a node. mint()
   // has always preserved those tuples. They cannot yield a truthful durable
