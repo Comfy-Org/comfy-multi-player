@@ -1109,9 +1109,9 @@ describe("define_subgraph: tuple interior links are stored in object form (BE-29
   it("is a no-op with an unchanged projection when the same tuple-form op is applied twice", () => {
     const doc = empty()
     const op: DefineSubgraphOp = { op: "define_subgraph", ...envelope(), subgraph_id: subgraphId, subgraph_definition: tupleDefinition() }
-    applyOps(doc, [op], catalog)
+    expect(applyOps(doc, [op], catalog).outcomes[0]?.outcome).toBe("applied")
     const before = projectDefinitions(doc)
-    expect(applyOps(doc, [op], catalog).outcomes[0]?.outcome).not.toBe("rejected")
+    expect(applyOps(doc, [op], catalog).outcomes[0]?.outcome).toBe("no-op")
     expect(projectDefinitions(doc)).toEqual(before)
   })
 })
