@@ -55,6 +55,22 @@ function definition(doc: Y.Doc) {
 }
 
 describe("interior delete_node regression", () => {
+  it("applies an interior delete once beside a tuple whose endpoint cannot be stringified", () => {
+    const seed = workflow();
+    const definitions = seed.definitions as { subgraphs: Array<{ links: unknown[] }> };
+    definitions.subgraphs[0]!.links.push([5, { toString: null }, 0, 11, 0, "INT"]);
+    const doc = mint(seed, catalog);
+    const op = remove();
+
+    expect(applyOps(doc, [op], catalog).outcomes).toEqual([{ op_id: op.op_id, outcome: "applied" }]);
+    expect(definition(doc).nodes.map(({ id }) => id)).toEqual([21]);
+    expect(definition(doc).links).toEqual([[5, { toString: null }, 0, 11, 0, "INT"]]);
+    expect(definition(doc).nodes[0]!.outputs).toMatchObject([{ links: [] }]);
+    const after = Y.encodeStateAsUpdate(doc);
+    expect(applyOps(doc, [op], catalog).outcomes).toEqual([{ op_id: op.op_id, outcome: "no-op" }]);
+    expect(Y.encodeStateAsUpdate(doc)).toEqual(after);
+  });
+
   it("deletes the addressed interior node and its links without touching a same-id root node", () => {
     const seeded = workflow();
     seeded.nodes.push({ id: 22, type: "Primitive", inputs: [], outputs: [] });
