@@ -60,6 +60,20 @@ function definitionNodes(doc: Y.Doc): WorkflowJSON["nodes"] {
 }
 
 describe("interior add_node regression", () => {
+  it("applies an interior add once beside a tuple whose endpoint cannot be stringified", () => {
+    const seed = structuredClone(workflow);
+    const definitions = seed.definitions as { subgraphs: Array<{ links: unknown[] }> };
+    definitions.subgraphs[0]!.links.push([5, { toString: null }, 0, 11, 0, "INT"]);
+    const doc = mint(seed, catalog);
+    const op = add();
+
+    expect(applyOps(doc, [op], catalog).outcomes).toEqual([{ op_id: op.op_id, outcome: "applied" }]);
+    expect(definitionNodes(doc).map(({ id }) => id)).toEqual([3]);
+    const after = Y.encodeStateAsUpdate(doc);
+    expect(applyOps(doc, [op], catalog).outcomes).toEqual([{ op_id: op.op_id, outcome: "no-op" }]);
+    expect(Y.encodeStateAsUpdate(doc)).toEqual(after);
+  });
+
   it("applies and projects a node inside the definition owned by an instance path", () => {
     const doc = mint(workflow, catalog);
     const op = add();
