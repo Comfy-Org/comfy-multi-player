@@ -249,6 +249,9 @@ describe("mint writes a definition's tuple interior links in object form (BE-294
     ["seven entries", [7, 1, 0, 2, 1, "IMAGE", "extra"]],
     ["a non-numeric origin slot", [7, 1, "0", 2, 1, "IMAGE"]],
     ["a non-numeric target slot", [7, 1, 0, 2, null, "IMAGE"]],
+    ["an object origin id", [7, { toString: null }, 0, 2, 1, "IMAGE"]],
+    ["a null target id", [7, 1, 0, null, 1, "IMAGE"]],
+    ["a null link id", [null, 1, 0, 2, 1, "IMAGE"]],
   ])("keeps a tuple with %s as given instead of refusing the workflow", (_name, link) => {
     expect(interiorLinks(project(mint(withInteriorLinks([link]), catalog), catalog))).toEqual([link]);
   });
