@@ -273,6 +273,25 @@ function mintDefinitionNodes(dm: Y.Map<unknown>, nodes: WorkflowNode[], catalog:
   dm.set("node_order", order);
 }
 
+/**
+ * A definition's interior link in the litegraph root TUPLE form
+ * (`[id, origin_id, origin_slot, target_id, target_slot, type]`), returned in
+ * the OBJECT form subgraph definitions use. The in-app agent has written
+ * model-authored definitions with tuple links (Sentry CLOUD-FRONTEND-PROD-3Y8,
+ * Linear BE-29498); the frontend then refused the whole subgraph. Only a
+ * six-entry tuple with string-or-number ids and numeric slots is converted:
+ * any other entry is kept as given, so mint never refuses a workflow over a
+ * link's shape, and interior handlers (which skip array entries) never meet
+ * a converted link whose endpoint they cannot stringify.
+ */
+function definitionLinkObject(ln: unknown): unknown {
+  if (!Array.isArray(ln) || ln.length !== 6) return ln;
+  const [id, originId, originSlot, targetId, targetSlot, type] = ln as unknown[];
+  if (typeof originSlot !== "number" || typeof targetSlot !== "number") return ln;
+  if (![id, originId, targetId].every((v) => typeof v === "string" || typeof v === "number")) return ln;
+  return { id, origin_id: originId, origin_slot: originSlot, target_id: targetId, target_slot: targetSlot, type };
+}
+
 function mintDefinitionLinks(dm: Y.Map<unknown>, links: unknown[]): void {
   const lm = new Y.Map<unknown>();
   const order: string[] = [];
@@ -302,7 +321,7 @@ function mintDefinitionLinks(dm: Y.Map<unknown>, links: unknown[]): void {
       usedKeys.add(key);
     }
     order.push(key);
-    lm.set(key, cloneForMap(ln, `mint: definition link ${key}`));
+    lm.set(key, cloneForMap(definitionLinkObject(ln), `mint: definition link ${key}`));
   });
   dm.set("links", lm);
   dm.set("link_order", order);

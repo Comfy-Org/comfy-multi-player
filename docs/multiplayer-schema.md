@@ -2065,6 +2065,18 @@ id-less entry. Pinned by `mint/project round-trips a definition's interior
 links in the frontend's OBJECT form` and by the corpus session, whose
 `base_workflow` is the verbatim template.
 
+Mint now also WRITES a definition's interior links in that object form. A
+six-entry tuple with numeric slots (`[id, origin_id, origin_slot, target_id,
+target_slot, type]`) is stored as `{id, origin_id, origin_slot, target_id,
+target_slot, type}` at every definition depth, on every path that mints a
+definition (`mint`, `define_subgraph`, `insert_workflow`). Root links stay
+tuples. Any other interior entry is kept as given, so mint never refuses a
+workflow over a link's shape. The in-app agent had written model-authored
+definitions with tuple links, and the frontend refused the whole subgraph.
+Documents minted earlier still project their stored tuples unchanged; the
+frontend reads both shapes. No new root or key, so `SCHEMA_VERSION` is not
+bumped.
+
 ### `SCHEMA_VERSION` is NOT bumped — the reasoning, for review
 
 No new root, no new per-node key: the opaque key is A2's, and a host array on

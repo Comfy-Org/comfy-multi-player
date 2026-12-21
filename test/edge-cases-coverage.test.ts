@@ -97,7 +97,7 @@ describe("mint + project — subgraph definition round-trip", () => {
     const sg = sgs[0]!;
     // interior nodes preserved in MINT order (2 then 1), not id-sorted
     expect((sg["nodes"] as Array<{ id: number }>).map((n) => n.id)).toEqual([2, 1]);
-    expect((sg["links"] as unknown[][]).map((l) => l[0])).toEqual([10, 11]);
+    expect((sg["links"] as Array<{ id: number }>).map((l) => l.id)).toEqual([10, 11]);
   });
 });
 

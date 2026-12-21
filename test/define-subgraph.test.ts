@@ -1070,3 +1070,48 @@ describe("define_subgraph application", () => {
     )
   })
 })
+
+describe("define_subgraph: tuple interior links are stored in object form (BE-29498)", () => {
+  const tupleDefinition = (): SubgraphDefinition => ({
+    ...definition(),
+    nodes: [
+      { id: 10, type: "Inner", inputs: [], outputs: [], widgets_values: [1] },
+      { id: 11, type: "Inner", inputs: [], outputs: [], widgets_values: [2] },
+    ],
+    links: [[5, 10, 0, 11, 0, "INT"]] as unknown as SubgraphDefinition["links"],
+  })
+
+  it("projects the defined subgraph's links as objects", () => {
+    const doc = empty()
+    const op: DefineSubgraphOp = { op: "define_subgraph", ...envelope(), subgraph_id: subgraphId, subgraph_definition: tupleDefinition() }
+    expect(applyOps(doc, [op], catalog).outcomes[0]).toMatchObject({ outcome: "applied" })
+    const subgraphs = (project(doc, catalog).definitions as { subgraphs: Array<{ id: unknown; links: unknown }> }).subgraphs
+    expect(subgraphs.find((sg) => sg.id === subgraphId)?.links).toEqual([{ id: 5, origin_id: 10, origin_slot: 0, target_id: 11, target_slot: 0, type: "INT" }])
+  })
+  const objectTwin = (): SubgraphDefinition => ({
+    ...tupleDefinition(),
+    links: [{ id: 5, origin_id: 10, origin_slot: 0, target_id: 11, target_slot: 0, type: "INT" }] as unknown as SubgraphDefinition["links"],
+  })
+  const projectDefinitions = (doc: Y.Doc) => project(doc, catalog).definitions
+
+  it("converges when the tuple-form definition and its object-form twin arrive in either order", () => {
+    const tupleOp: DefineSubgraphOp = { op: "define_subgraph", ...envelope(), subgraph_id: subgraphId, subgraph_definition: tupleDefinition() }
+    const objectOp: DefineSubgraphOp = { op: "define_subgraph", ...envelope(), subgraph_id: subgraphId, subgraph_definition: objectTwin() }
+    const first = empty()
+    applyOps(first, [tupleOp], catalog)
+    expect(applyOps(first, [objectOp], catalog).outcomes[0]).toMatchObject({ outcome: "no-op" })
+    const second = empty()
+    applyOps(second, [objectOp], catalog)
+    expect(applyOps(second, [tupleOp], catalog).outcomes[0]).toMatchObject({ outcome: "no-op" })
+    expect(projectDefinitions(first)).toEqual(projectDefinitions(second))
+  })
+
+  it("is a no-op with an unchanged projection when the same tuple-form op is applied twice", () => {
+    const doc = empty()
+    const op: DefineSubgraphOp = { op: "define_subgraph", ...envelope(), subgraph_id: subgraphId, subgraph_definition: tupleDefinition() }
+    expect(applyOps(doc, [op], catalog).outcomes[0]?.outcome).toBe("applied")
+    const before = projectDefinitions(doc)
+    expect(applyOps(doc, [op], catalog).outcomes[0]?.outcome).toBe("no-op")
+    expect(projectDefinitions(doc)).toEqual(before)
+  })
+})

@@ -95,8 +95,8 @@ describe("W8 projection goldens (KA-3, KA-4, KA-12)", () => {
       { id: "b", type: "Unknown" },
     ]);
     expect(sg.links).toEqual([
-      ["a", 2, 0, 1, 0, "X"],
-      ["b", 1, 0, 2, 0, "X"],
+      { id: "a", origin_id: 2, origin_slot: 0, target_id: 1, target_slot: 0, type: "X" },
+      { id: "b", origin_id: 1, origin_slot: 0, target_id: 2, target_slot: 0, type: "X" },
     ]);
   });
 });

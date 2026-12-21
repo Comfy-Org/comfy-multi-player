@@ -372,10 +372,13 @@ describe("insert_workflow: happy path", () => {
       ? projected
       : projected.definitions!.subgraphs![0]!) as {
         nodes: Array<{ title?: string; inputs?: Array<{ name: string; link: unknown }> }>;
-        links: unknown[][];
+        links: unknown[];
       };
     const sink = projectedGraph.nodes!.find((node) => node.title === `${scope} sentinel sink`)!;
-    const remappedLinkId = (projectedGraph.links![0] as unknown[])[0];
+    // Root links stay tuples; a definition's interior links project in object form.
+    const firstLink = projectedGraph.links![0];
+    const remappedLinkId = Array.isArray(firstLink) ? firstLink[0] : (firstLink as { id: unknown }).id;
+    expect(remappedLinkId).not.toBe("null");
 
     expect(sink.inputs).toEqual([
       { name: "unconnected", link: null },
