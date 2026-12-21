@@ -556,10 +556,10 @@ describe("mint: interior nodes and links keep MINT order, not sorted-by-id order
       },
     } as unknown as WorkflowJSON;
     const sg = (project(mint(wf, catalog), catalog)["definitions"] as {
-      subgraphs: { nodes: { id: unknown }[]; links: unknown[][] }[];
+      subgraphs: { nodes: { id: unknown }[]; links: { id: unknown }[] }[];
     }).subgraphs[0]!;
     expect(sg.nodes.map((n) => n.id)).toEqual([9, 3, 20]);
-    expect(sg.links.map((l) => l[0])).toEqual([5, 2]);
+    expect(sg.links.map((l) => l.id)).toEqual([5, 2]);
   });
 });
 

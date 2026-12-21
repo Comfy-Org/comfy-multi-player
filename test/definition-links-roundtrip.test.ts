@@ -126,7 +126,7 @@ describe("mint → project keeps a definition's interior links distinct (fronten
     expect(out.nodes.find((n) => n.id === 9)!.inputs).toEqual([{ name: "images", type: "IMAGE", link: 62 }]);
   });
 
-  it("still keys the litegraph TUPLE form by link[0], and an id-less entry by its position rather than 'undefined'", () => {
+  it("keys the litegraph TUPLE form by link[0] (projected as an object), and an id-less entry by its position rather than 'undefined'", () => {
     const wf = zImageTemplate();
     const sg = (wf["definitions"] as { subgraphs: { links: unknown[] }[] }).subgraphs[0]!;
     sg.links = [
@@ -136,7 +136,12 @@ describe("mint → project keeps a definition's interior links distinct (fronten
       { origin_id: 29, origin_slot: 0, target_id: 8, target_slot: 1, type: "VAE" },
     ];
     const out = project(mint(wf, catalog), catalog);
-    expect(interiorLinks(out)).toEqual(sg.links);
+    expect(interiorLinks(out)).toEqual([
+      { id: 1, origin_id: 27, origin_slot: 0, target_id: 33, target_slot: 0, type: "CONDITIONING" },
+      { id: 2, origin_id: 28, origin_slot: 0, target_id: 11, target_slot: 0, type: "MODEL" },
+      sg.links[2],
+      sg.links[3],
+    ]);
   });
 
   it("reserves a later explicit '#0' before allocating the id-less link at position zero", () => {
@@ -175,7 +180,10 @@ describe("mint → project keeps a definition's interior links distinct (fronten
     const tuple = ["#0", 901, 17, 902, 18, "TUPLE"];
     const doc = mint(withInteriorLinks([idless, tuple]), catalog);
 
-    expect(interiorLinks(project(doc, catalog))).toEqual([idless, tuple]);
+    expect(interiorLinks(project(doc, catalog))).toEqual([
+      idless,
+      { id: "#0", origin_id: 901, origin_slot: 17, target_id: 902, target_slot: 18, type: "TUPLE" },
+    ]);
     expect(interiorLinkStorage(doc)).toEqual({ keys: ["#0~1", "#0"], order: ["#0~1", "#0"] });
   });
 
@@ -191,7 +199,64 @@ describe("mint → project keeps a definition's interior links distinct (fronten
     const object = { id: "2", origin_id: 1501, origin_slot: 29, target_id: 1502, target_slot: 30, type: "OBJECT" };
     const doc = mint(withInteriorLinks([tuple, object]), catalog);
 
-    expect(interiorLinks(project(doc, catalog))).toEqual([tuple, object]);
+    expect(interiorLinks(project(doc, catalog))).toEqual([
+      { id: 1, origin_id: 1401, origin_slot: 27, target_id: 1402, target_slot: 28, type: "TUPLE" },
+      object,
+    ]);
     expect(interiorLinkStorage(doc)).toEqual({ keys: ["1", "2"], order: ["1", "2"] });
+  });
+});
+
+/**
+ * The in-app agent has written model-authored definitions whose interior links
+ * use the root tuple form; the frontend refused the whole subgraph (Sentry
+ * CLOUD-FRONTEND-PROD-3Y8, Linear BE-29498). Mint stores them in object form
+ * at every depth, and keeps any entry it cannot convert as given.
+ */
+describe("mint writes a definition's tuple interior links in object form (BE-29498)", () => {
+  const tupleLink = [7, 1, 0, 2, 1, "IMAGE"];
+  const objectLink = { id: 7, origin_id: 1, origin_slot: 0, target_id: 2, target_slot: 1, type: "IMAGE" };
+  const INNER = "9b7d2a4e-5c1f-4e8a-9d3b-6f2a1c0e7b54";
+
+  function nested(links: unknown[]): WorkflowJSON {
+    const wf = zImageTemplate();
+    const sg = (wf["definitions"] as { subgraphs: Record<string, unknown>[] }).subgraphs[0]!;
+    sg["definitions"] = { subgraphs: [{ id: INNER, nodes: [{ id: 1, type: "Inner" }, { id: 2, type: "Inner" }], links }] };
+    return wf;
+  }
+  const nestedLinks = (wf: WorkflowJSON) =>
+    ((interiorDefinition(wf)["definitions"] as { subgraphs: { links: unknown[] }[] }).subgraphs[0]!).links;
+  const interiorDefinition = (wf: WorkflowJSON) =>
+    (wf["definitions"] as { subgraphs: Record<string, unknown>[] }).subgraphs[0]!;
+
+  it("stores a top-level definition's tuple link as an object", () => {
+    const doc = mint(withInteriorLinks([tupleLink]), catalog);
+    const stored = (doc.getMap<Y.Map<unknown>>("definitions").get(DEF)!.get("links") as Y.Map<unknown>).get("7");
+    expect(stored).toEqual(objectLink);
+    expect(interiorLinks(project(doc, catalog))).toEqual([objectLink]);
+  });
+
+  it("converts tuple links inside a nested definition", () => {
+    expect(nestedLinks(project(mint(nested([tupleLink]), catalog), catalog))).toEqual([objectLink]);
+  });
+
+  it("keeps root links in tuple form", () => {
+    expect(project(mint(withInteriorLinks([tupleLink]), catalog), catalog).links).toEqual([[62, 57, 0, 9, 0, "IMAGE"]]);
+  });
+
+  it.each([
+    ["five entries", [7, 1, 0, 2, 1]],
+    ["seven entries", [7, 1, 0, 2, 1, "IMAGE", "extra"]],
+    ["a non-numeric origin slot", [7, 1, "0", 2, 1, "IMAGE"]],
+    ["a non-numeric target slot", [7, 1, 0, 2, null, "IMAGE"]],
+  ])("keeps a tuple with %s as given instead of refusing the workflow", (_name, link) => {
+    expect(interiorLinks(project(mint(withInteriorLinks([link]), catalog), catalog))).toEqual([link]);
+  });
+
+  it("does not mutate the caller's workflow", () => {
+    const wf = withInteriorLinks([tupleLink]);
+    const before = structuredClone(wf);
+    mint(wf, catalog);
+    expect(wf).toEqual(before);
   });
 });
