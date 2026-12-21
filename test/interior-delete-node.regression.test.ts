@@ -64,6 +64,8 @@ describe("interior delete_node regression", () => {
 
     expect(applyOps(doc, [op], catalog).outcomes).toEqual([{ op_id: op.op_id, outcome: "applied" }]);
     expect(definition(doc).nodes.map(({ id }) => id)).toEqual([21]);
+    expect(definition(doc).links).toEqual([[5, { toString: null }, 0, 11, 0, "INT"]]);
+    expect(definition(doc).nodes[0]!.outputs).toMatchObject([{ links: [] }]);
     const after = Y.encodeStateAsUpdate(doc);
     expect(applyOps(doc, [op], catalog).outcomes).toEqual([{ op_id: op.op_id, outcome: "no-op" }]);
     expect(Y.encodeStateAsUpdate(doc)).toEqual(after);
