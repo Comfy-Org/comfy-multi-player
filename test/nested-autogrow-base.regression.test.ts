@@ -1,14 +1,13 @@
 /**
- * A nested autogrow group (one under a dynamic combo, e.g.
- * `model.reference_images`) is the name before the LAST dot, the same as
- * comfy-cli `_autogrow_base`. The applier used to split on the first dot, so a
- * collision rename in a nested group minted `model.model0` (a slot the server
- * cannot map) and the nested group shared one write register with every other
- * group under the same combo.
+ * A collision rename in an autogrow group nested under a dynamic combo (e.g.
+ * `model.reference_images`) stays in that group, the same as comfy-cli
+ * `_autogrow_base`. The applier used to rename from the first dot segment, so
+ * it minted `model.model0`, a slot the server cannot map. Ranking stays on the
+ * first segment so nested sibling groups still converge.
  */
 import { describe, expect, it } from "vitest";
-import { applyOps, mint, project, writeTarget, type ConnectOp, type WorkflowJSON } from "../src/index.js";
-import { rejectedOutcome } from "./apply-result-helpers.js";
+import { applyOps, mint, project, type ConnectOp, type WorkflowJSON } from "../src/index.js";
+import { noOpIds, rejectedOutcome } from "./apply-result-helpers.js";
 import { loadCatalog } from "./helpers.js";
 
 const catalog = loadCatalog();
@@ -60,7 +59,7 @@ function inputNames(doc: ReturnType<typeof mint>): string[] {
   return (node.inputs as { name: string }[]).map((i) => i.name);
 }
 
-describe("nested autogrow group = name before the last dot (comfy-cli parity)", () => {
+describe("nested autogrow rename stays in the nested group (comfy-cli parity)", () => {
   it("a nested collision renames inside the nested group, never to `model.model0`", () => {
     const doc = mint(base, catalog);
     const ops = [
@@ -76,32 +75,27 @@ describe("nested autogrow group = name before the last dot (comfy-cli parity)", 
     for (const name of grown) expect(name.startsWith("model.reference_images.")).toBe(true);
   });
 
-  it("converges whichever order the two colliding nested grows arrive in", () => {
+  it("colliding nested grows converge in both arrival orders, and a replay is a no-op", () => {
     const a = grow("alice", 911, "model.reference_images.image0");
     const b = grow("bob", 912, "model.reference_images.image0");
     const d1 = mint(base, catalog);
     const d2 = mint(base, catalog);
-    applyOps(d1, [a, b], catalog);
-    applyOps(d2, [b, a], catalog);
-    expect(inputNames(d1)).toEqual(inputNames(d2));
+    expect(rejectedOutcome(applyOps(d1, [a, b], catalog))).toBeUndefined();
+    expect(rejectedOutcome(applyOps(d2, [b, a], catalog))).toBeUndefined();
+    expect(project(d1, catalog)).toEqual(project(d2, catalog));
+    const before = project(d1, catalog);
+    const replay = applyOps(d1, [a, b], catalog);
+    expect(noOpIds(replay)).toEqual([a.op_id, b.op_id]);
+    expect(project(d1, catalog)).toEqual(before);
   });
 
-  it("nested sibling groups under one combo are separate write registers", () => {
-    expect(writeTarget(grow("alice", 1, "model.reference_images.image0"))).toEqual([
-      "input",
-      "10",
-      "grow",
-      "model.reference_images",
-    ]);
-    expect(writeTarget(grow("alice", 2, "model.reference_videos.video0"))).toEqual([
-      "input",
-      "10",
-      "grow",
-      "model.reference_videos",
-    ]);
-  });
-
-  it("a top-level group keeps its one-dot register and rename", () => {
-    expect(writeTarget(grow("alice", 3, "images.image0"))).toEqual(["input", "10", "grow", "images"]);
+  it("grows into two nested sibling groups converge in both arrival orders", () => {
+    const a = grow("alice", 921, "model.reference_images.image0");
+    const b = grow("bob", 922, "model.reference_videos.video0");
+    const d1 = mint(base, catalog);
+    const d2 = mint(base, catalog);
+    expect(rejectedOutcome(applyOps(d1, [a, b], catalog))).toBeUndefined();
+    expect(rejectedOutcome(applyOps(d2, [b, a], catalog))).toBeUndefined();
+    expect(project(d1, catalog)).toEqual(project(d2, catalog));
   });
 });

@@ -4,7 +4,6 @@
  * op-vocabulary-v1.md §8.1/§8.2 (code-point string order, op_id tiebreak).
  */
 
-import { autogrowBase } from "./autogrow-base.js";
 import { checkExhaustive } from "./exhaustive.js";
 import { LEGACY_NODE_INCARNATION, type StampKey, type WireOp } from "./types.js";
 
@@ -126,13 +125,11 @@ export function writeTarget(op: WireOp): unknown[] {
         // comfy-cli `_write_target` at amendment v1.5 (PR #818,
         // `ba0b0b92abcc86b01e8a6704d07088f92afe7aa7`). Truncating at the first
         // dot made `foo.bar` and `foo.baz` contend for one slot. An ordinary
-        // autogrow keeps the base-name key: its family IS the register, and the
-        // family ends at the LAST dot so a nested group (`model.reference_images`)
-        // does not contend with its sibling (`model.reference_videos`).
+        // autogrow keeps the base-name key: its family IS the register.
         if (op.grow.promoted === true) {
           return ["input", String(op.to_node), "grow", String(op.grow.name)];
         }
-        return ["input", String(op.to_node), "grow", autogrowBase(String(op.grow.name))];
+        return ["input", String(op.to_node), "grow", String(op.grow.name).split(".", 1)[0]];
       }
       if (op.path && op.path.length > 0) {
         return ["input", op.path.map(String), String(op.to_node), op.to_slot];

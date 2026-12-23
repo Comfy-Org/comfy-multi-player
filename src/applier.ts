@@ -3017,7 +3017,12 @@ function growInputSlot(
     mset(dst, "inputs", ins);
   }
   const insArr = ins as Y.Array<unknown>;
-  const family = autogrowBase(grow.name);
+  // The RANK scope stays the first dot segment on purpose: nested sibling
+  // groups under one dynamic combo (`model.reference_images` and
+  // `model.reference_videos`) share one `inputs` array, so they must be ranked
+  // together to converge, and stored `grow`/`grow_request` records are keyed by
+  // it. Only the NAME base (`autogrowBase`) ends at the last dot.
+  const family = grow.name.split(".", 1)[0]!;
   // Inputcount grows use bare names. Their canonical rank is destination-wide,
   // not one independent rank per requested bare-name family (#156 / option D).
   const rankScope = grow.inputcount != null && !grow.name.includes(".") ? "__inputcount__" : family;
@@ -3060,7 +3065,7 @@ function growInputSlot(
     grow.inputcount != null,
   ]);
   const toIdx = normalizeGrowFamily(
-    { doc, inputs: insArr, dst, catalog, family, rankScope },
+    { doc, inputs: insArr, dst, catalog, rankScope },
     op.to_node,
     op.link_id,
     insArr.length - 1,
@@ -3078,7 +3083,6 @@ interface GrowFamilyContext {
   inputs: Y.Array<unknown>;
   dst: Y.Map<unknown>;
   catalog: WidgetCatalog | undefined;
-  family: string;
   rankScope: string;
 }
 
@@ -3105,7 +3109,7 @@ function normalizeGrowFamily(
   currentGrowId: unknown,
   appendedIndex: number,
 ): number {
-  const { doc, inputs, dst, catalog, family, rankScope } = ctx;
+  const { doc, inputs, dst, catalog, rankScope } = ctx;
   const stamps = stampsMap(doc);
   const records: {
     index: number;
@@ -3135,7 +3139,7 @@ function normalizeGrowFamily(
     const [requested, widget, isInputcount] = request;
     let name: string;
     if (isInputcount) name = nextInputcountName(inputs, requested, occupied);
-    else name = nextAutogrowName(inputs, requested, widget ? null : (templates?.[family] ?? null), occupied);
+    else name = nextAutogrowName(inputs, requested, widget ? null : (templates?.[autogrowBase(requested)] ?? null), occupied);
     names.push(name);
     occupied.add(name);
   }
@@ -3757,7 +3761,7 @@ function disconnectTargetKey(doc: Y.Doc, op: DisconnectOp, linkId: unknown): str
       return JSON.stringify(["input", String(op.to_node), "grow", destination.name]);
     }
     if (destination?.kind === "autogrow" && "request" in destination) {
-      return JSON.stringify(["input", String(op.to_node), "grow", autogrowBase(destination.request.name)]);
+      return JSON.stringify(["input", String(op.to_node), "grow", destination.request.name.split(".", 1)[0]]);
     }
   }
   return stampTargetKey(op);
