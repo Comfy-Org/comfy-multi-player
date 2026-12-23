@@ -5,6 +5,7 @@
  * it minted `model.model0`, a slot the server cannot map. Ranking stays on the
  * first segment so nested sibling groups still converge.
  */
+import * as Y from "yjs";
 import { describe, expect, it } from "vitest";
 import { applyOps, mint, project, type ConnectOp, type WorkflowJSON } from "../src/index.js";
 import { noOpIds, rejectedOutcome } from "./apply-result-helpers.js";
@@ -54,7 +55,18 @@ const base: WorkflowJSON = {
   last_link_id: 0,
 };
 
-function inputNames(doc: ReturnType<typeof mint>): string[] {
+/** Two replicas forked from ONE seeded snapshot (KA-10), never two independent mints. */
+function forkTwo(): [Y.Doc, Y.Doc] {
+  const snapshot = Y.encodeStateAsUpdate(mint(base, catalog));
+  const fork = (): Y.Doc => {
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, snapshot);
+    return doc;
+  };
+  return [fork(), fork()];
+}
+
+function inputNames(doc: Y.Doc): string[] {
   const node = project(doc, catalog).nodes.find((n) => n.id === 10)!;
   return (node.inputs as { name: string }[]).map((i) => i.name);
 }
@@ -82,8 +94,7 @@ describe("nested autogrow rename stays in the nested group (comfy-cli parity)", 
   it("colliding nested grows converge in both arrival orders, and a replay is a no-op", () => {
     const a = grow("alice", 911, "model.reference_images.image0");
     const b = grow("bob", 912, "model.reference_images.image0");
-    const d1 = mint(base, catalog);
-    const d2 = mint(base, catalog);
+    const [d1, d2] = forkTwo();
     expect(rejectedOutcome(applyOps(d1, [a, b], catalog))).toBeUndefined();
     expect(rejectedOutcome(applyOps(d2, [b, a], catalog))).toBeUndefined();
     expect(project(d1, catalog)).toEqual(project(d2, catalog));
@@ -96,8 +107,7 @@ describe("nested autogrow rename stays in the nested group (comfy-cli parity)", 
   it("grows into two nested sibling groups converge in both arrival orders", () => {
     const a = grow("alice", 921, "model.reference_images.image0");
     const b = grow("bob", 922, "model.reference_videos.video0");
-    const d1 = mint(base, catalog);
-    const d2 = mint(base, catalog);
+    const [d1, d2] = forkTwo();
     expect(rejectedOutcome(applyOps(d1, [a, b], catalog))).toBeUndefined();
     expect(rejectedOutcome(applyOps(d2, [b, a], catalog))).toBeUndefined();
     expect(project(d1, catalog)).toEqual(project(d2, catalog));
