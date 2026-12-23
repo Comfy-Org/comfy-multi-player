@@ -3241,7 +3241,10 @@ function nextAutogrowName(
         : `${template.names[template.names.length - 1]!}${n}`;
     }
     if (template?.prefix) return `${template.prefix}${n}`;
-    const stem = base.endsWith("s") ? base.slice(0, -1) : base;
+    // The element name must stay dot-free, so a nested group's fallback stem
+    // is its terminal segment (`model.reference_images` → `reference_image`).
+    const group = base.slice(base.lastIndexOf(".") + 1);
+    const stem = group.endsWith("s") ? group.slice(0, -1) : group;
     return `${stem}${n}`;
   };
   let n = 0;

@@ -70,9 +70,13 @@ describe("nested autogrow rename stays in the nested group (comfy-cli parity)", 
     const names = inputNames(doc);
     expect(names).not.toContain("model.model0");
     expect(names).toContain("model.reference_images.image0");
-    const grown = names.filter((n) => n !== "model.reference_images");
-    expect(grown).toHaveLength(2);
-    for (const name of grown) expect(name.startsWith("model.reference_images.")).toBe(true);
+    // No catalog template for this class: the fallback element stem is the
+    // group's terminal segment, so the element name stays dot-free.
+    expect(names).toEqual([
+      "model.reference_images",
+      "model.reference_images.image0",
+      "model.reference_images.reference_image0",
+    ]);
   });
 
   it("colliding nested grows converge in both arrival orders, and a replay is a no-op", () => {
@@ -97,5 +101,8 @@ describe("nested autogrow rename stays in the nested group (comfy-cli parity)", 
     expect(rejectedOutcome(applyOps(d1, [a, b], catalog))).toBeUndefined();
     expect(rejectedOutcome(applyOps(d2, [b, a], catalog))).toBeUndefined();
     expect(project(d1, catalog)).toEqual(project(d2, catalog));
+    const before = project(d1, catalog);
+    expect(noOpIds(applyOps(d1, [a, b], catalog))).toEqual([a.op_id, b.op_id]);
+    expect(project(d1, catalog)).toEqual(before);
   });
 });
