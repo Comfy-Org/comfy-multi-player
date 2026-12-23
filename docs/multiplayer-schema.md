@@ -510,7 +510,7 @@ so a raw key gave `7` and `"7"` two registers for one node.
 | `set_widget` (interior) | `("widget", resolved_path, node_incarnation, inner_widget)` — all three address forms normalize here (§5.2) | yes |
 | `set_widget` (promoted host write, A15) | `("widget", String(node_id), node_incarnation, widget_name)` — `node_id` is the instance id, or the joined `instance_path` (`"57/61"`) for a nested host; the SAME register a top-level named write on that node claims (comfy-cli `_write_target`) | yes |
 | `connect` (concrete slot) | `("input", String(to_node), to_slot)` | **yes (A1)** |
-| `connect` (autogrow) | `("input", String(to_node), "grow", base_name)` | no — identity only, canonicalized by stamp (A7) |
+| `connect` (autogrow) | `("input", String(to_node), "grow", base_name)` — `base_name` is everything before the LAST dot (comfy-cli `_autogrow_base`), so a group nested under a dynamic combo keys as `model.reference_images`, not `model` | no — identity only, canonicalized by stamp (A7) |
 | `connect` (promoted input, A15) | `("input", String(to_node), "grow", name)` with the FULL declared name (names may contain dots — `images.image0`), matching comfy-cli `_write_target` at amendment v1.5 (`ba0b0b92abcc86b01e8a6704d07088f92afe7aa7`); only an ordinary autogrow keys by base name | **yes (A15)** — one register named by the definition |
 | every `connect` (link identity, A18) | `("link", String(link_id))` | **yes (A18)** — greatest stamp owns the complete tuple and coherent endpoint references |
 | `set_node_field` (package-local, A21) | `("node_field", String(node_id), node_incarnation, field)` | **yes (A21)** — one register per field and node lifetime |

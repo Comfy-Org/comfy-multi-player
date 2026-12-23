@@ -80,6 +80,7 @@
 
 import * as Y from "yjs";
 import { assertNever } from "./exhaustive.js";
+import { autogrowBase } from "./autogrow-base.js";
 import {
   OPAQUE_WIDGETS_KEY,
   adel,
@@ -3016,7 +3017,7 @@ function growInputSlot(
     mset(dst, "inputs", ins);
   }
   const insArr = ins as Y.Array<unknown>;
-  const family = grow.name.split(".", 1)[0]!;
+  const family = autogrowBase(grow.name);
   // Inputcount grows use bare names. Their canonical rank is destination-wide,
   // not one independent rank per requested bare-name family (#156 / option D).
   const rankScope = grow.inputcount != null && !grow.name.includes(".") ? "__inputcount__" : family;
@@ -3034,7 +3035,7 @@ function growInputSlot(
     // never the dotted autogrow shape (comfy-cli `_next_inputcount_name`).
     name = nextInputcountName(insArr, grow.name);
   } else {
-    const base = grow.name.split(".", 1)[0]!;
+    const base = autogrowBase(grow.name);
     const template = grow.widget
       ? null
       : (catalogEntry(catalog, String(dst.get("type") ?? ""))?.autogrow_templates?.[base] ?? null);
@@ -3228,7 +3229,7 @@ function nextAutogrowName(
 ): string {
   const taken = occupied ?? slotNames(ins);
   if (!taken.has(requested)) return requested;
-  const base = requested.split(".", 1)[0]!;
+  const base = autogrowBase(requested);
   const elem = (n: number): string => {
     if (template?.names?.length) {
       return n < template.names.length
@@ -3756,7 +3757,7 @@ function disconnectTargetKey(doc: Y.Doc, op: DisconnectOp, linkId: unknown): str
       return JSON.stringify(["input", String(op.to_node), "grow", destination.name]);
     }
     if (destination?.kind === "autogrow" && "request" in destination) {
-      return JSON.stringify(["input", String(op.to_node), "grow", destination.request.name.split(".", 1)[0]]);
+      return JSON.stringify(["input", String(op.to_node), "grow", autogrowBase(destination.request.name)]);
     }
   }
   return stampTargetKey(op);
