@@ -7,6 +7,18 @@ this package uses semantic versioning.
 
 ## Unreleased
 
+### Changed
+
+- A promoted host write whose `promoted.repair` carries the writer's resolved
+  plan now applies the definition input, boundary link, backing slot, host
+  input, `proxyWidgets` dispositions and value together, or is refused with
+  the document unchanged (ADR-OPS-WIDGET-0041, FRONT-5168). **Breaking for
+  producers:** a repair without `plan` (comfy-cli's current ids-only payload)
+  is refused `promoted_repair_unresolved` instead of storing the value without
+  its declaration. comfy-cli must send `plan` before a doc host adopts this
+  release. New rejection codes: `promoted_repair_unresolved`,
+  `promoted_repair_mismatch`. No root, key or schema version changes.
+
 ### Fixed
 
 - `mint()` no longer throws `link <id> destination node id must be a non-empty

@@ -283,6 +283,67 @@ export interface PromotedHostWrite {
    * Must cover `value_index`.
    */
   host_widgets_values: unknown[];
+  /**
+   * A legacy `properties.proxyWidgets` repair the write depends on
+   * (ADR-OPS-WIDGET-0041, FRONT-5168). The values in `host_widgets_values`
+   * are laid out over the definition AFTER the repair, so the repair and the
+   * value apply together or not at all. A repair without a resolved `plan`
+   * (comfy-cli's ids-only payload) is refused: the applier cannot know the
+   * socket type or which entries have a backing slot.
+   */
+  repair?: PromotedRepair;
+}
+
+/** One `properties.proxyWidgets` tuple: `[source node, widget]` or `[source node, widget, disambiguator]`. */
+export type ProxyWidgetEntry = [string, string] | [string, string, string];
+
+/** `promoted.repair` (ADR-OPS-WIDGET-0041). */
+export interface PromotedRepair {
+  /** The legacy entry that triggered the repair, when the write targets it. Informational. */
+  entry?: ProxyWidgetEntry;
+  /** comfy-cli's minted ids per repairable entry, keyed `<source node>.<widget>`. */
+  ids: Record<string, { input: string; links: number[] }>;
+  /** The writer's resolved migration plan for the host's `proxyWidgets`. Required. */
+  plan?: PromotedRepairPlan;
+}
+
+/**
+ * The writer's resolved `proxyWidgets` migration for one host instance. Every
+ * current `proxyWidgets` entry must appear exactly once across `declarations`,
+ * `consumed`, `skipped` and `remaining`; an incomplete plan is refused.
+ */
+export interface PromotedRepairPlan {
+  /** Entries that need a new definition input, backing slot and boundary link. */
+  declarations: PromotedRepairDeclaration[];
+  /** Entries already backed by a declared input; removed from `proxyWidgets`. */
+  consumed: ProxyWidgetEntry[];
+  /** Entries with no backing input (a frontend-only control, for example); quarantined with a reason. */
+  skipped: PromotedRepairSkip[];
+  /** Entries left pending in `proxyWidgets` (a preview exposure, or a catalog gap). */
+  remaining?: ProxyWidgetEntry[];
+}
+
+export interface PromotedRepairDeclaration {
+  entry: ProxyWidgetEntry;
+  /** The definition input to declare. `id` and the link must equal `repair.ids[<entry>]`. */
+  input: { id: string; name: string; type: string; label?: string };
+  /** Exactly one boundary link id, from the definition's input node to the backing slot. */
+  links: [number];
+  /**
+   * The interior slot the input drives. `node` and `widget` must name the
+   * entry's own source node and widget. `create: true` appends the slot at
+   * index `slot`, which must be the node's current input count; otherwise the
+   * slot must exist, be named for `widget`, and be unlinked.
+   */
+  backing: { node: NodeId; slot: number; widget: string; create: boolean };
+}
+
+export interface PromotedRepairSkip {
+  entry: ProxyWidgetEntry;
+  /** Why the entry has no backing input, e.g. `missingSubgraphInput`. Non-empty. */
+  reason: string;
+  /** The legacy host value the entry held, kept on the quarantine record. */
+  host_value?: unknown;
 }
 
 /** Fields every `connect` carries, whichever way its destination slot is addressed. */
