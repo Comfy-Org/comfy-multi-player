@@ -7,6 +7,17 @@ this package uses semantic versioning.
 
 ## Unreleased
 
+## 0.3.15 - 2026-12-29
+
+### Added
+
+- Export `catalogPlacesDynamicName` from the package entry point (#306).
+  For occurrence 0, it checks names declared by any DynamicCombo option or
+  DynamicGroup field in the pinned catalog, independent of the selected option
+  and current group row count. The applier also checks the node's current
+  widget order. The wire format, operation kinds and schema version stay
+  unchanged.
+
 ### Fixed
 
 - `mint()` no longer throws `link <id> destination node id must be a non-empty
@@ -16,6 +27,16 @@ this package uses semantic versioning.
   without a `__link_state` descriptor, like a link whose endpoint node is
   missing. An invalid link tuple id is still refused. No wire key, op kind or
   schema version changes.
+- `mint()` stores a subgraph definition's interior links that arrive in the
+  root six-entry tuple form (string or numeric ids, numeric slots) as link
+  objects, at every definition depth (#313). The frontend reads definition
+  links as objects and refused the whole subgraph. Other entries and root
+  links are kept as given.
+- A grow into an autogrow group nested under a dynamic combo now renames a
+  collision from the name before the last dot, matching comfy-cli
+  `_autogrow_base`, so nested groups no longer share one write register
+  (#314). Grow ranking and stored grow records keep their first-segment keys,
+  so existing documents are unchanged.
 
 ## 0.3.14 - 2026-11-19
 
