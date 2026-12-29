@@ -170,6 +170,32 @@ describe("FRONT-5168: the resolved repair plan applies with the value", () => {
       expect(project(b, catalog)).toEqual(project(a, catalog))
       expect(host(project(a, catalog)).node.widgets_values).toEqual(["synthetic later prompt", ...VALUES.slice(1)])
     })
+
+    for (const [age, stamp] of [["newer", 3], ["older", 1]] as const) it(`${arrival}: a concurrent ${age} write to another promoted widget converges with a repair write in both orders`, () => {
+      // The repair stores the writer's whole array over the repaired layout but
+      // stamps only its own widget. A concurrent write by another actor to a
+      // sibling widget must win that index whichever op this replica meets first.
+      const seedDoc = arrive(arrival)
+      const repair = writeOf(arrival, seedDoc)
+      const other = structuredClone(fixture(`agent-host-write-${arrival}.json`))
+      other.op_id = "d".repeat(32)
+      other.actor = "user:human"
+      other.stamp = [stamp, "user:human"]
+      other.base_version = 3
+      other.widget = "unet_name"
+      other.old = VALUES[1]
+      other.value = "synthetic-unet-z.safetensors"
+      other.promoted.value_index = 1
+      other.promoted.host_widgets_values = [VALUES[0], "synthetic-unet-z.safetensors", ...VALUES.slice(2)]
+      delete other.promoted.repair
+
+      const a = arrive(arrival)
+      const b = arrive(arrival)
+      expect(applyOps(a, [repair, other as Op], catalog).outcomes.map((o) => o.outcome)).toEqual(["applied", "applied"])
+      expect(applyOps(b, [other as Op, repair], catalog).outcomes.map((o) => o.outcome)).toEqual(["applied", "applied"])
+      expect(project(b, catalog)).toEqual(project(a, catalog))
+      expect(host(project(b, catalog)).node.widgets_values).toEqual([VALUES[0], "synthetic-unet-z.safetensors", ...VALUES.slice(2)])
+    })
   }
 })
 
