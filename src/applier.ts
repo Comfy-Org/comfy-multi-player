@@ -2204,7 +2204,7 @@ function requireRepairedLayout(
   plan: PromotedRepairPlan,
   scope: RepairScope,
   pending: PromotedRepairDeclaration[],
-): void {
+): string[] {
   const backing = repairedWidgetBacking(scope, pending);
   for (const entry of plan.consumed) {
     if (!backing.some((b) => b.node === entry[0] && b.widget === entry[1])) {
@@ -2218,6 +2218,7 @@ function requireRepairedLayout(
   if (widgetInputs[promoted.valueIndex] !== op.widget) {
     repairRefused(`value_index ${String(promoted.valueIndex)} is '${String(widgetInputs[promoted.valueIndex])}' on the repaired definition, not '${op.widget}'`);
   }
+  return widgetInputs;
 }
 
 function writeBackingSlot(source: Y.Map<unknown>, declaration: PromotedRepairDeclaration): void {
@@ -2336,16 +2337,48 @@ function preparePromotedRepair(
   plan: PromotedRepairPlan,
   target: Y.Map<unknown>,
   catalog?: WidgetCatalog,
-): () => boolean {
+): { write: () => boolean; layout: string[] } {
   const scope = repairScope(doc, target, catalog);
   const pending = pendingDeclarations(scope, plan);
   const rewriteProperties = requireCompleteDispositions(target, plan, pending.length);
-  requireRepairedLayout(op, promoted, plan, scope, pending);
-  return () => {
-    if (pending.length > 0) writeRepairDeclarations(doc, op, scope, pending, target);
-    if (rewriteProperties) writeRepairProperties(target, plan);
-    return pending.length > 0 || rewriteProperties;
+  const layout = requireRepairedLayout(op, promoted, plan, scope, pending);
+  return {
+    layout,
+    write: () => {
+      if (pending.length > 0) writeRepairDeclarations(doc, op, scope, pending, target);
+      if (rewriteProperties) writeRepairProperties(target, plan);
+      return pending.length > 0 || rewriteProperties;
+    },
   };
+}
+
+/**
+ * The array a repair stores: the writer's materialization over the repaired
+ * layout, except at an index whose promoted widget already has its own
+ * register on this host. A repair stamps only its own widget, so a sibling
+ * write that arrives after it always lands; keeping the stored sibling value
+ * here gives the same result when the sibling write arrived first, whatever
+ * the two stamps. Declarations append to the definition, so a stored index
+ * keeps naming the same input after the repair. Without this the replicas
+ * diverge on a concurrent sibling edit.
+ */
+function repairedHostValues(
+  target: Y.Map<unknown>,
+  op: SetWidgetOp,
+  promoted: ParsedPromotedHostWrite,
+  layout: string[],
+  stamps: Y.Map<unknown>,
+): unknown[] {
+  const next = structuredClone(promoted.hostValues);
+  const current = target.get(OPAQUE_WIDGETS_KEY);
+  if (!Array.isArray(current)) return next;
+  const shared = Math.min(current.length, next.length);
+  for (let i = 0; i < shared; i++) {
+    if (i === promoted.valueIndex) continue;
+    const sibling = stampTargetKey({ ...op, widget: layout[i]!, widget_occurrence: 0 } as SetWidgetOp);
+    if (stamps.get(sibling) != null) next[i] = structuredClone(current[i]);
+  }
+  return next;
 }
 
 /**
@@ -2369,7 +2402,9 @@ function applyRepairedHostWrite(
       `set_widget: promoted.repair targets node ${String(target.get("id"))}, whose values are name-addressed, not a subgraph instance (ADR-OPS-WIDGET-0041)`,
     );
   }
-  const repaired = preparePromotedRepair(doc, op, promoted, plan, target, catalog)();
+  const prepared = preparePromotedRepair(doc, op, promoted, plan, target, catalog);
+  const hostValues = repairedHostValues(target, op, promoted, prepared.layout, write.stamps);
+  const repaired = prepared.write();
   // The repair is structural and idempotent, so it lands whatever the value's
   // LWW verdict: a replica that meets a later write first must still reach the
   // same definition when this one arrives (comfy-cli runs its migration
@@ -2378,7 +2413,7 @@ function applyRepairedHostWrite(
   if (!repaired) return null;
   // The stored array was laid out over the definition BEFORE the repair;
   // comfy-cli's materialization is the array over the repaired one.
-  writeOpaqueHostValues(target, structuredClone(promoted.hostValues), promoted.valueIndex, op.value);
+  writeOpaqueHostValues(target, hostValues, promoted.valueIndex, op.value);
   mset(write.stamps, write.targetKey, write.key);
   return "applied";
 }

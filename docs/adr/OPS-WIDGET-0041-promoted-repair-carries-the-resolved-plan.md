@@ -62,8 +62,10 @@ with the document byte-identical (KA-4) when:
 
 A plan that is already in the document must match it exactly. It then writes only the value. The
 structural half lands even when the value loses LWW. That way a replica that meets a later write first
-still converges, which matches comfy-cli running its migration unconditionally. No root, key or
-`SCHEMA_VERSION` changes.
+still converges, which matches comfy-cli running its migration unconditionally. The stored array is
+the writer's, except at an index whose sibling widget already has its own register on the host: that
+index keeps the stored value, so a concurrent sibling edit converges in both arrival orders. No root,
+key or `SCHEMA_VERSION` changes.
 
 Proven by `test/front5168-promoted-repair-plan.test.ts` (both #25638 arrivals, 17 refusals each with
 byte identity, replay, an already-applied plan, LWW in both orders, mint/project round trip) and by
