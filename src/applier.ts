@@ -80,6 +80,7 @@
 
 import * as Y from "yjs";
 import { assertNever } from "./exhaustive.js";
+import { autogrowBase } from "./autogrow-base.js";
 import {
   OPAQUE_WIDGETS_KEY,
   adel,
@@ -3016,6 +3017,11 @@ function growInputSlot(
     mset(dst, "inputs", ins);
   }
   const insArr = ins as Y.Array<unknown>;
+  // The RANK scope stays the first dot segment on purpose: nested sibling
+  // groups under one dynamic combo (`model.reference_images` and
+  // `model.reference_videos`) share one `inputs` array, so they must be ranked
+  // together to converge, and stored `grow`/`grow_request` records are keyed by
+  // it. Only the NAME base (`autogrowBase`) ends at the last dot.
   const family = grow.name.split(".", 1)[0]!;
   // Inputcount grows use bare names. Their canonical rank is destination-wide,
   // not one independent rank per requested bare-name family (#156 / option D).
@@ -3034,7 +3040,7 @@ function growInputSlot(
     // never the dotted autogrow shape (comfy-cli `_next_inputcount_name`).
     name = nextInputcountName(insArr, grow.name);
   } else {
-    const base = grow.name.split(".", 1)[0]!;
+    const base = autogrowBase(grow.name);
     const template = grow.widget
       ? null
       : (catalogEntry(catalog, String(dst.get("type") ?? ""))?.autogrow_templates?.[base] ?? null);
@@ -3059,7 +3065,7 @@ function growInputSlot(
     grow.inputcount != null,
   ]);
   const toIdx = normalizeGrowFamily(
-    { doc, inputs: insArr, dst, catalog, family, rankScope },
+    { doc, inputs: insArr, dst, catalog, rankScope },
     op.to_node,
     op.link_id,
     insArr.length - 1,
@@ -3077,7 +3083,6 @@ interface GrowFamilyContext {
   inputs: Y.Array<unknown>;
   dst: Y.Map<unknown>;
   catalog: WidgetCatalog | undefined;
-  family: string;
   rankScope: string;
 }
 
@@ -3104,7 +3109,7 @@ function normalizeGrowFamily(
   currentGrowId: unknown,
   appendedIndex: number,
 ): number {
-  const { doc, inputs, dst, catalog, family, rankScope } = ctx;
+  const { doc, inputs, dst, catalog, rankScope } = ctx;
   const stamps = stampsMap(doc);
   const records: {
     index: number;
@@ -3134,7 +3139,7 @@ function normalizeGrowFamily(
     const [requested, widget, isInputcount] = request;
     let name: string;
     if (isInputcount) name = nextInputcountName(inputs, requested, occupied);
-    else name = nextAutogrowName(inputs, requested, widget ? null : (templates?.[family] ?? null), occupied);
+    else name = nextAutogrowName(inputs, requested, widget ? null : (templates?.[autogrowBase(requested)] ?? null), occupied);
     names.push(name);
     occupied.add(name);
   }
@@ -3228,7 +3233,7 @@ function nextAutogrowName(
 ): string {
   const taken = occupied ?? slotNames(ins);
   if (!taken.has(requested)) return requested;
-  const base = requested.split(".", 1)[0]!;
+  const base = autogrowBase(requested);
   const elem = (n: number): string => {
     if (template?.names?.length) {
       return n < template.names.length
@@ -3236,7 +3241,10 @@ function nextAutogrowName(
         : `${template.names[template.names.length - 1]!}${n}`;
     }
     if (template?.prefix) return `${template.prefix}${n}`;
-    const stem = base.endsWith("s") ? base.slice(0, -1) : base;
+    // The element name must stay dot-free, so a nested group's fallback stem
+    // is its terminal segment (`model.reference_images` → `reference_image`).
+    const group = base.slice(base.lastIndexOf(".") + 1);
+    const stem = group.endsWith("s") ? group.slice(0, -1) : group;
     return `${stem}${n}`;
   };
   let n = 0;
