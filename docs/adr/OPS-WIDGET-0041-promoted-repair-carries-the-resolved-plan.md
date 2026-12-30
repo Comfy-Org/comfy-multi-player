@@ -60,7 +60,9 @@ with the document byte-identical (KA-4) when:
 - the definition is shared: `shared_definition_unforked`. comfy-cli forks first, and the fork id is not
   on the wire.
 
-A plan that is already in the document must match it exactly. It then writes only the value. The
+A plan that is already in the document must match it exactly, label included. It then writes only the value,
+and when its stamp is earlier than the one the repair link was ordered by, it moves that link's order
+stamp down, so the link sorts at the earliest matching repair on every replica. The
 structural half lands even when the value loses LWW. That way a replica that meets a later write first
 still converges, which matches comfy-cli running its migration unconditionally. The stored array is
 the writer's, except at an index whose sibling widget already has its own register on the host: that
