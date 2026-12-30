@@ -199,6 +199,66 @@ describe("FRONT-5168: the resolved repair plan applies with the value", () => {
   }
 })
 
+describe("FRONT-5168: repair plans converge and stay consistent (PR 315 review)", () => {
+  for (const arrival of ARRIVALS) {
+    it(`${arrival}: a repair that loses LWW still stores the repaired layout, keeping the winning value`, () => {
+      const seedDoc = arrive(arrival)
+      const repair = writeOf(arrival, seedDoc)
+      const newer = structuredClone(fixture(`agent-host-write-${arrival}.json`))
+      newer.op_id = "e".repeat(32)
+      newer.actor = "user:human"
+      newer.stamp = [5, "user:human"]
+      newer.base_version = 5
+      newer.value = "synthetic human prompt"
+      newer.promoted.host_widgets_values = ["synthetic human prompt", ...VALUES.slice(1, 6)]
+      delete newer.promoted.repair
+
+      const a = arrive(arrival)
+      const b = arrive(arrival)
+      applyOps(a, [repair, newer as Op], catalog)
+      expect(applyOps(b, [newer as Op, repair], catalog).outcomes.map((o) => o.outcome)).toEqual(["applied", "lww-dropped"])
+      expect(project(b, catalog)).toEqual(project(a, catalog))
+      expect(host(project(b, catalog)).node.widgets_values).toEqual(["synthetic human prompt", ...VALUES.slice(1)])
+    })
+
+    it(`${arrival}: a second op carrying an applied plan with remaining entries writes its value`, () => {
+      const doc = arrive(arrival)
+      const keep = (plan: any) => { plan.remaining = [plan.consumed.pop()] }
+      const first = writeOf(arrival, doc, keep)
+      const second = writeOf(arrival, doc, (plan, op) => {
+        keep(plan)
+        op.op_id = "f".repeat(32)
+        op.stamp = [3, ACTOR]
+        op.base_version = 3
+        op.value = "synthetic second agent prompt"
+      })
+      expect(applyOps(doc, [first], catalog).outcomes[0]?.outcome).toBe("applied")
+      expect(applyOps(doc, [second], catalog).outcomes[0]?.outcome).toBe("applied")
+      expect(host(project(doc, catalog)).node.widgets_values[0]).toBe("synthetic second agent prompt")
+    })
+
+    it(`${arrival}: two declarations may not reserve the same created backing slot`, () => {
+      const doc = arrive(arrival)
+      const op = writeOf(arrival, doc, (plan, op) => {
+        const [skip] = plan.skipped.splice(0, 1)
+        const ids = { input: "0f0f0f0f-0000-4000-8000-000000000001", links: [3040688214605078] }
+        op.promoted.repair.ids[`${skip.entry[0]}.${skip.entry[1]}`] = ids
+        plan.declarations.push({
+          entry: skip.entry,
+          input: { id: ids.input, name: "control_after_generate", type: "COMBO" },
+          links: ids.links,
+          backing: { node: skip.entry[0], slot: 0, widget: "control_after_generate", create: true },
+        })
+        op.promoted.host_widgets_values = [...VALUES, "randomize"]
+      })
+      const before = bytes(doc)
+      const [outcome] = applyOps(doc, [op], catalog).outcomes
+      expect(outcome?.outcome === "rejected" ? outcome.reason.code : outcome?.outcome).toBe("promoted_repair_mismatch")
+      expect(bytes(doc)).toBe(before)
+    })
+  }
+})
+
 describe("FRONT-5168: an incomplete or inconsistent repair is refused without a write", () => {
   const refusals: Array<[string, string, (plan: any, op: any) => void]> = [
     ["the ids-only payload (no plan)", "promoted_repair_unresolved", (_plan, op) => { delete op.promoted.repair.plan }],
