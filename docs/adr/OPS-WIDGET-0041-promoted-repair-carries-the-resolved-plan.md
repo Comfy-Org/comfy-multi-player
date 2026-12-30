@@ -50,7 +50,7 @@ input, the host's `proxyWidgets`/quarantine, and the host value in one transacti
 with the document byte-identical (KA-4) when:
 
 - the plan is missing: `promoted_repair_unresolved`. This is comfy-cli's current ids-only payload.
-- the plan is malformed, repeats an entry or id, disagrees with `repair.ids`, or wires a declaration to
+- the plan is malformed, declares no input, repeats an entry or id, disagrees with `repair.ids`, or wires a declaration to
   a slot other than its own entry's: `malformed_op`. These checks read only the op (A6).
 - the plan does not match the document: `promoted_repair_mismatch`. That covers a host
   `proxyWidgets` set that differs from the plan's entries, a created slot not at the node's input

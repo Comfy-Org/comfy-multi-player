@@ -2023,6 +2023,12 @@ function promotedRepairPlan(repair: unknown): PromotedRepairPlan {
       .map((raw, i) => parseRepairSkip(raw, `plan.skipped[${String(i)}]`)),
     remaining: remaining.map((raw, i) => proxyEntryOf(raw, `plan.remaining[${String(i)}]`)),
   };
+  if (parsed.declarations.length === 0) {
+    // comfy-cli attaches a repair only when an entry needs a new input. A plan
+    // with nothing to declare would write skip records with no stamp to order
+    // them by, so two such plans could keep different records by arrival order.
+    repairMalformed("plan declares no input; a repair must declare at least one");
+  }
   requireDistinctPlan(parsed, ids);
   return parsed;
 }
@@ -2360,7 +2366,13 @@ function writeHostInput(target: Y.Map<unknown>, declaration: PromotedRepairDecla
     mset(target, "inputs", inputs);
   }
   const array = inputs as Y.Array<unknown>;
-  if (array.toArray().some((entry) => slotRecord(entry)?.["name"] === declaration.input.name)) return;
+  if (array.toArray().some((entry) => slotRecord(entry)?.["name"] === declaration.input.name)) {
+    // A host that already serializes the input takes the plan's label, as a
+    // later earlier-stamped plan would (reconcileMatchedRepair), so both
+    // arrival orders agree.
+    relabelHostInput(target, declaration);
+    return;
+  }
   const input = new Y.Map<unknown>();
   if (declaration.input.label !== undefined) input.set("label", declaration.input.label);
   input.set("name", declaration.input.name);
