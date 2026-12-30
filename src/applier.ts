@@ -2086,6 +2086,7 @@ function requireSameDeclaration(scope: RepairScope, existing: DefinitionInputRec
   const link = slotRecord(scope.links.get(String(linkId)));
   const same = existing["name"] === declaration.input.name &&
     existing["type"] === declaration.input.type &&
+    existing["label"] === declaration.input.label &&
     Array.isArray(existing["linkIds"]) &&
     existing["linkIds"].includes(linkId) &&
     link !== null &&
@@ -2131,15 +2132,23 @@ function requireBackingSlot(
   if (record["link"] != null) repairRefused(`backing slot ${String(slot)} on node ${String(node)} is already linked`);
 }
 
-/** The declarations that still need writing; throws on any that cannot land. */
-function pendingDeclarations(scope: RepairScope, plan: PromotedRepairPlan): PromotedRepairDeclaration[] {
+/**
+ * The declarations that still need writing (`pending`) and the ones the
+ * definition already holds (`matched`); throws on any that cannot land.
+ */
+function pendingDeclarations(
+  scope: RepairScope,
+  plan: PromotedRepairPlan,
+): { pending: PromotedRepairDeclaration[]; matched: PromotedRepairDeclaration[] } {
   const pending: PromotedRepairDeclaration[] = [];
+  const matched: PromotedRepairDeclaration[] = [];
   const created = new Map<string, string[]>();
   const reserved = new Set<string>();
   for (const declaration of plan.declarations) {
     const existing = scope.inputs.find((input) => input["id"] === declaration.input.id);
     if (existing !== undefined) {
       requireSameDeclaration(scope, existing, declaration);
+      matched.push(declaration);
       continue;
     }
     if (scope.inputs.some((input) => input["name"] === declaration.input.name)) {
@@ -2150,7 +2159,26 @@ function pendingDeclarations(scope: RepairScope, plan: PromotedRepairPlan): Prom
     requireBackingSlot(scope, declaration, created, reserved);
     pending.push(declaration);
   }
-  return pending;
+  return { pending, matched };
+}
+
+/**
+ * Identical plans arrive in any order, and the first one to land creates the
+ * repair link with its own order stamp. A matching plan with an earlier stamp
+ * moves that stamp down, so the link sorts at the earliest matching repair's
+ * stamp on every replica (KA-4), even when the value lost LWW. Runs in the
+ * write phase only, so a refused plan stays byte-identical.
+ */
+function reconcileRepairLinkOrder(doc: Y.Doc, op: SetWidgetOp, scope: RepairScope, matched: PromotedRepairDeclaration[]): void {
+  const stamps = stampsMap(doc);
+  const key = stampKey(op);
+  for (const declaration of matched) {
+    const linkKey = String(declaration.links[0]);
+    const recorded = stamps.get(JSON.stringify(["interior_link_order", scope.definitionId, linkKey]));
+    if (Array.isArray(recorded) && compareStampKeys(key, recorded as StampKey) < 0) {
+      recordInteriorLinkOrder(scope.definition, stamps, linkKey, key);
+    }
+  }
 }
 
 /**
@@ -2362,12 +2390,13 @@ function preparePromotedRepair(
   catalog?: WidgetCatalog,
 ): { write: () => boolean; layout: string[] } {
   const scope = repairScope(doc, target, catalog);
-  const pending = pendingDeclarations(scope, plan);
+  const { pending, matched } = pendingDeclarations(scope, plan);
   const rewriteProperties = requireCompleteDispositions(target, plan, pending.length);
   const layout = requireRepairedLayout(op, promoted, plan, scope, pending);
   return {
     layout,
     write: () => {
+      if (matched.length > 0) reconcileRepairLinkOrder(doc, op, scope, matched);
       if (pending.length > 0) writeRepairDeclarations(doc, op, scope, pending, target);
       if (rewriteProperties) writeRepairProperties(target, plan);
       return pending.length > 0 || rewriteProperties;
