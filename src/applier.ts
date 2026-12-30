@@ -2096,16 +2096,33 @@ function requireSameDeclaration(scope: RepairScope, existing: DefinitionInputRec
   }
 }
 
-function requireBackingSlot(scope: RepairScope, declaration: PromotedRepairDeclaration): void {
+/**
+ * Checks one declaration's backing slot against the node as the EARLIER
+ * declarations of the same plan leave it: `created` counts slots they append
+ * per node, and `reserved` holds every `node/slot` they already claim, so two
+ * declarations can neither append at the same index nor link the same slot.
+ */
+function requireBackingSlot(
+  scope: RepairScope,
+  declaration: PromotedRepairDeclaration,
+  created: Map<string, string[]>,
+  reserved: Set<string>,
+): void {
   const { node, slot, widget, create } = declaration.backing;
   const source = scope.nodes.get(String(node));
   if (!(source instanceof Y.Map)) repairRefused(`backing node ${String(node)} is not in definition ${scope.definitionId}`);
+  const reservation = JSON.stringify([String(node), slot]);
+  if (reserved.has(reservation)) repairRefused(`backs two declarations with slot ${String(slot)} on node ${String(node)}`);
+  reserved.add(reservation);
   const slots = inputSlots(source);
   if (create) {
-    if (slot !== slots.length) repairRefused(`creates backing slot ${String(slot)} on node ${String(node)}, which has ${String(slots.length)} inputs`);
-    if (slots.some((entry) => slotNamesWidget(slotRecord(entry), widget))) {
+    const appended = created.get(String(node)) ?? [];
+    const expected = slots.length + appended.length;
+    if (slot !== expected) repairRefused(`creates backing slot ${String(slot)} on node ${String(node)}, which will have ${String(expected)} inputs`);
+    if (appended.includes(widget) || slots.some((entry) => slotNamesWidget(slotRecord(entry), widget))) {
       repairRefused(`creates a backing slot for '${widget}' on node ${String(node)}, which already has one`);
     }
+    created.set(String(node), [...appended, widget]);
     return;
   }
   const record = slotRecord(slots[slot]);
@@ -2117,6 +2134,8 @@ function requireBackingSlot(scope: RepairScope, declaration: PromotedRepairDecla
 /** The declarations that still need writing; throws on any that cannot land. */
 function pendingDeclarations(scope: RepairScope, plan: PromotedRepairPlan): PromotedRepairDeclaration[] {
   const pending: PromotedRepairDeclaration[] = [];
+  const created = new Map<string, string[]>();
+  const reserved = new Set<string>();
   for (const declaration of plan.declarations) {
     const existing = scope.inputs.find((input) => input["id"] === declaration.input.id);
     if (existing !== undefined) {
@@ -2128,7 +2147,7 @@ function pendingDeclarations(scope: RepairScope, plan: PromotedRepairPlan): Prom
     }
     const [linkId] = declaration.links;
     if (scope.links.has(String(linkId))) repairRefused(`link ${String(linkId)} already exists in definition ${scope.definitionId}`);
-    requireBackingSlot(scope, declaration);
+    requireBackingSlot(scope, declaration, created, reserved);
     pending.push(declaration);
   }
   return pending;
@@ -2157,6 +2176,10 @@ function requireCompleteDispositions(target: Y.Map<unknown>, plan: PromotedRepai
     if (pending > 0) repairRefused(`declares ${String(pending)} inputs, but host ${host} carries no proxyWidgets entries to migrate`);
     return false;
   }
+  // Already applied: the host carries exactly the plan's `remaining` entries
+  // and every declaration is in place, so only the value is left to write.
+  const left = (plan.remaining ?? []).map(proxyEntryKey).sort(codePointCompare);
+  if (pending === 0 && left.length > 0 && JSON.stringify(left) === JSON.stringify(carried)) return false;
   if (JSON.stringify(planned) !== JSON.stringify(carried)) {
     repairRefused(`accounts for ${String(planned.length)} proxyWidgets entries, but host ${host} carries ${String(carried.length)} different ones; every entry needs a disposition`);
   }
@@ -2409,7 +2432,19 @@ function applyRepairedHostWrite(
   // LWW verdict: a replica that meets a later write first must still reach the
   // same definition when this one arrives (comfy-cli runs its migration
   // unconditionally for the same reason).
-  if (write.lwwDropped) return "lww-dropped";
+  if (write.lwwDropped) {
+    // The value lost, but the layout still changed: store the repaired array
+    // with the winning value kept at its index (its stamp is untouched), so
+    // this replica matches one that met the repair before the newer write.
+    if (repaired) {
+      const current = target.get(OPAQUE_WIDGETS_KEY);
+      const winning = Array.isArray(current) && promoted.valueIndex < current.length
+        ? current[promoted.valueIndex]
+        : hostValues[promoted.valueIndex];
+      writeOpaqueHostValues(target, hostValues, promoted.valueIndex, winning);
+    }
+    return "lww-dropped";
+  }
   if (!repaired) return null;
   // The stored array was laid out over the definition BEFORE the repair;
   // comfy-cli's materialization is the array over the repaired one.
