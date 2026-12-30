@@ -387,6 +387,26 @@ describe("FRONT-5168: identical repair plans agree on everything they write (PR 
     expect(host(project(a, catalog)).node.inputs.find((i) => i.name === "noise_seed")?.["label"]).toBeUndefined()
   })
 
+  // https://github.com/Comfy-Org/comfy-multi-player/pull/315#discussion_r5093157776
+  it("complete: a stale quarantine record for a skipped entry converges in both orders", () => {
+    const workflow = workflowFixture()
+    const hostNode = (workflow.nodes as unknown as HostNode[]).find((n) => n.id === 62)!
+    hostNode.properties["proxyWidgetErrorQuarantine"] = [
+      { originalEntry: ["25", "control_after_generate"], reason: "stale", attemptedAtVersion: 1, hostValue: "increment" },
+    ]
+    const load = () => mint(structuredClone(workflow), catalog)
+    const early = repairAt(load(), 1, "1")
+    const late = repairAt(load(), 3, "3", (plan) => { plan.skipped[0]!.host_value = "fixed" })
+    const a = load()
+    const b = load()
+    run(a, early, late)
+    run(b, late, early)
+    expect(project(b, catalog)).toEqual(project(a, catalog))
+    expect(host(project(a, catalog)).node.properties["proxyWidgetErrorQuarantine"]).toEqual([
+      { originalEntry: ["25", "control_after_generate"], reason: "missingSubgraphInput", attemptedAtVersion: 1 },
+    ])
+  })
+
   // https://github.com/Comfy-Org/comfy-multi-player/pull/315#discussion_r5092687999
   // https://github.com/Comfy-Org/comfy-multi-player/pull/315#discussion_r5092869820
   // Two plans that agree on the wiring but not on a label or a skip record:
