@@ -2086,7 +2086,6 @@ function requireSameDeclaration(scope: RepairScope, existing: DefinitionInputRec
   const link = slotRecord(scope.links.get(String(linkId)));
   const same = existing["name"] === declaration.input.name &&
     existing["type"] === declaration.input.type &&
-    existing["label"] === declaration.input.label &&
     Array.isArray(existing["linkIds"]) &&
     existing["linkIds"].includes(linkId) &&
     link !== null &&
@@ -2163,22 +2162,75 @@ function pendingDeclarations(
 }
 
 /**
- * Identical plans arrive in any order, and the first one to land creates the
- * repair link with its own order stamp. A matching plan with an earlier stamp
- * moves that stamp down, so the link sorts at the earliest matching repair's
- * stamp on every replica (KA-4), even when the value lost LWW. Runs in the
- * write phase only, so a refused plan stays byte-identical.
+ * Matching plans arrive in any order, and the first one to land writes the
+ * repair link (with its own order stamp), the input label and the skip
+ * records. A matching plan with an earlier stamp takes those over: it moves
+ * the link's order stamp down and rewrites the label and its own skip
+ * records, so every replica keeps the earliest matching plan's fields (KA-4),
+ * even when the value lost LWW. Runs in the write phase only, so a refused
+ * plan stays byte-identical.
  */
-function reconcileRepairLinkOrder(doc: Y.Doc, op: SetWidgetOp, scope: RepairScope, matched: PromotedRepairDeclaration[]): void {
+function reconcileMatchedRepair(
+  doc: Y.Doc,
+  op: SetWidgetOp,
+  scope: RepairScope,
+  plan: PromotedRepairPlan,
+  matched: PromotedRepairDeclaration[],
+  target: Y.Map<unknown>,
+): void {
   const stamps = stampsMap(doc);
   const key = stampKey(op);
-  for (const declaration of matched) {
-    const linkKey = String(declaration.links[0]);
-    const recorded = stamps.get(JSON.stringify(["interior_link_order", scope.definitionId, linkKey]));
-    if (Array.isArray(recorded) && compareStampKeys(key, recorded as StampKey) < 0) {
-      recordInteriorLinkOrder(scope.definition, stamps, linkKey, key);
-    }
+  const earlier = matched.filter((declaration) => {
+    const recorded = stamps.get(JSON.stringify(["interior_link_order", scope.definitionId, String(declaration.links[0])]));
+    return Array.isArray(recorded) && compareStampKeys(key, recorded as StampKey) < 0;
+  });
+  if (earlier.length === 0) return;
+  const stored = scope.definition.get("inputs");
+  const inputs: unknown[] = Array.isArray(stored) ? structuredClone(stored) : [];
+  for (const declaration of earlier) {
+    recordInteriorLinkOrder(scope.definition, stamps, String(declaration.links[0]), key);
+    const at = inputs.findIndex((input) => isPlainRecord(input) && input["id"] === declaration.input.id);
+    const rest = Object.fromEntries(Object.entries(inputs[at] as Record<string, unknown>).filter(([field]) => field !== "label"));
+    inputs[at] = declaration.input.label === undefined ? rest : { ...rest, label: declaration.input.label };
+    relabelHostInput(target, declaration);
   }
+  if (JSON.stringify(inputs) !== JSON.stringify(stored)) mset(scope.definition, "inputs", inputs);
+  const properties = target.get("properties");
+  const quarantine = isPlainRecord(properties) && Array.isArray(properties[REPAIR_QUARANTINE_PROPERTY])
+    ? properties[REPAIR_QUARANTINE_PROPERTY].filter(isPlainRecord)
+    : [];
+  const next = quarantine.map((record) => {
+    const original = record["originalEntry"];
+    const skip = Array.isArray(original) ? plan.skipped.find((s) => proxyEntryKey(s.entry) === proxyEntryKey(original)) : undefined;
+    return skip === undefined ? record : quarantineRecord(skip);
+  });
+  if (JSON.stringify(next) !== JSON.stringify(quarantine)) {
+    mset(target, "properties", { ...structuredClone(properties as Record<string, unknown>), [REPAIR_QUARANTINE_PROPERTY]: next });
+  }
+}
+
+function quarantineRecord(skip: PromotedRepairSkip): Record<string, unknown> {
+  return {
+    originalEntry: [...skip.entry],
+    reason: skip.reason,
+    attemptedAtVersion: REPAIR_QUARANTINE_VERSION,
+    ...(Object.hasOwn(skip, "host_value") ? { hostValue: structuredClone(skip.host_value) } : {}),
+  };
+}
+
+/** Rebuild the host input in `writeHostInput`'s key order with this declaration's label. */
+function relabelHostInput(target: Y.Map<unknown>, declaration: PromotedRepairDeclaration): void {
+  const inputs = target.get("inputs");
+  if (!(inputs instanceof Y.Array)) return;
+  const at = inputs.toArray().findIndex((entry) => slotRecord(entry)?.["name"] === declaration.input.name);
+  if (at < 0) return;
+  const current = slotRecord(inputs.get(at)) ?? {};
+  if (current["label"] === declaration.input.label) return;
+  const input = new Y.Map<unknown>();
+  if (declaration.input.label !== undefined) input.set("label", declaration.input.label);
+  for (const [field, value] of Object.entries(current)) if (field !== "label") input.set(field, structuredClone(value));
+  adel(inputs, at);
+  inputs.insert(at, [input]);
 }
 
 /**
@@ -2360,12 +2412,7 @@ function writeRepairProperties(target: Y.Map<unknown>, plan: PromotedRepairPlan)
     .map(proxyEntryKey));
   for (const skip of plan.skipped) {
     if (quarantined.has(proxyEntryKey(skip.entry))) continue;
-    quarantine.push({
-      originalEntry: [...skip.entry],
-      reason: skip.reason,
-      attemptedAtVersion: REPAIR_QUARANTINE_VERSION,
-      ...(Object.hasOwn(skip, "host_value") ? { hostValue: structuredClone(skip.host_value) } : {}),
-    });
+    quarantine.push(quarantineRecord(skip));
   }
   if (quarantine.length > 0) next[REPAIR_QUARANTINE_PROPERTY] = quarantine;
   const remaining = plan.remaining ?? [];
@@ -2396,7 +2443,7 @@ function preparePromotedRepair(
   return {
     layout,
     write: () => {
-      if (matched.length > 0) reconcileRepairLinkOrder(doc, op, scope, matched);
+      if (matched.length > 0) reconcileMatchedRepair(doc, op, scope, plan, matched, target);
       if (pending.length > 0) writeRepairDeclarations(doc, op, scope, pending, target);
       if (rewriteProperties) writeRepairProperties(target, plan);
       return pending.length > 0 || rewriteProperties;
