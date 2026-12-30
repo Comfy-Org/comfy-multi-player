@@ -9,31 +9,26 @@
 // here as the writer would send it: `25.noise_seed` needs a new INT input and
 // a new RandomNoise slot, `25.control_after_generate` has no backing input,
 // and the other six entries are already linked.
-import { readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
-import * as Y from "yjs"
+import type * as Y from "yjs"
 
-import { applyOps, mint, project, type Op, type WidgetCatalog, type WorkflowJSON } from "../src/index.js"
+import { applyOps, mint, project, type Op, type PromotedRepairPlan, type ProxyWidgetEntry, type WorkflowJSON } from "../src/index.js"
+import {
+  ACTOR,
+  ARRIVALS,
+  type Arrival,
+  type HostNode,
+  type HostWrite,
+  type RepairIds,
+  arrive,
+  bytes,
+  catalog,
+  expectUntouched,
+  host,
+  hostWriteFixture,
+  workflowFixture,
+} from "./front5168-fixtures.js"
 
-const fixture = (name: string): any =>
-  JSON.parse(readFileSync(new URL(`./fixtures/front5168/${name}`, import.meta.url), "utf8"))
-
-const catalog: WidgetCatalog = {
-  types: {
-    CLIPLoader: { widget_order: ["clip_name", "type", "device"] },
-    CLIPTextEncode: { widget_order: ["text"] },
-    ImageScaleToTotalPixels: { widget_order: ["upscale_method", "megapixels", "resolution_steps"] },
-    LoadImage: { widget_order: ["image", "upload"] },
-    LoraLoaderModelOnly: { widget_order: ["lora_name", "strength_model"] },
-    PrimitiveBoolean: { widget_order: ["value"] },
-    RandomNoise: { widget_order: ["noise_seed", "control_after_generate"] },
-    UNETLoader: { widget_order: ["unet_name", "weight_dtype"] },
-    VAELoader: { widget_order: ["vae_name"] },
-  },
-}
-const ACTOR = "agent:probe:turn-1"
-type Arrival = "complete" | "incremental"
-const ARRIVALS: Arrival[] = ["incremental", "complete"]
 const VALUES = [
   "synthetic first agent prompt",
   "synthetic-unet-a.safetensors",
@@ -44,34 +39,26 @@ const VALUES = [
   424242,
 ]
 
-function arrive(arrival: Arrival) {
-  const workflow: WorkflowJSON = fixture("workflow.json")
-  const doc = mint(arrival === "complete" ? structuredClone(workflow) : { nodes: [], links: [] }, catalog)
-  if (arrival === "incremental") {
-    const insert = { op: "insert_workflow", op_id: "a".repeat(32), actor: ACTOR, base_version: 1, stamp: [1, ACTOR], workflow }
-    expect(applyOps(doc, [insert as unknown as Op], catalog).outcomes[0]?.outcome).toBe("applied")
-  }
-  return doc
-}
-
-const host = (wf: WorkflowJSON) => {
-  const subgraphs = (wf.definitions?.subgraphs ?? []) as any[]
-  const node = wf.nodes.find((n: any) => subgraphs.some((s) => s.id === n.type)) as any
-  return { sg: subgraphs.find((s) => s.id === node.type), node }
+/** The one minted id pair a fixture write carries. */
+function mintedIds(write: HostWrite): [string, RepairIds] {
+  const [first] = Object.entries(write.promoted.repair?.ids ?? {})
+  if (first === undefined) throw new Error("fixture write carries no repair ids")
+  return first
 }
 
 /** The writer's resolved plan for this host, as `plan_proxy_migration` decides it. */
-function resolvedPlan(doc: Y.Doc, write: any) {
+function resolvedPlan(doc: Y.Doc, write: HostWrite): PromotedRepairPlan {
   const { node } = host(project(doc, catalog))
-  const entries = node.properties.proxyWidgets as [string, string][]
-  const [key, ids] = Object.entries(write.promoted.repair.ids)[0] as [string, { input: string; links: number[] }]
-  const seed = entries.find(([, widget]) => widget === "noise_seed")!
+  const entries = node.properties.proxyWidgets ?? []
+  const [key, ids] = mintedIds(write)
+  const seed = entries.find(([, widget]) => widget === "noise_seed")
+  if (seed === undefined) throw new Error("fixture host has no noise_seed entry")
   expect(`${seed[0]}.${seed[1]}`).toBe(key)
   return {
     declarations: [{
       entry: seed,
       input: { id: ids.input, name: "noise_seed", type: "INT" },
-      links: [ids.links[0]],
+      links: [ids.links[0]!],
       backing: { node: seed[0], slot: 0, widget: "noise_seed", create: true },
     }],
     consumed: entries.filter(([, widget]) => widget !== "noise_seed" && widget !== "control_after_generate"),
@@ -81,38 +68,50 @@ function resolvedPlan(doc: Y.Doc, write: any) {
   }
 }
 
-function writeOf(arrival: Arrival, doc: Y.Doc, edit: (plan: any, op: any) => void = () => {}): Op {
-  const write = fixture(`agent-host-write-${arrival}.json`)
+type PlanEdit = (plan: PromotedRepairPlan, op: HostWrite) => void
+
+function writeOf(arrival: Arrival, doc: Y.Doc, edit: PlanEdit = () => {}): HostWrite {
+  const write = hostWriteFixture(arrival)
   const plan = resolvedPlan(doc, write)
-  const op = { ...write, base_version: 2, stamp: [2, write.actor] }
-  op.promoted = { ...op.promoted, repair: { ...op.promoted.repair, plan } }
+  const op: HostWrite = { ...write, base_version: 2, stamp: [2, write.actor] }
+  op.promoted = { ...op.promoted, repair: { ...op.promoted.repair!, plan } }
   edit(plan, op)
-  return op as Op
+  return op
 }
 
-const bytes = (doc: Y.Doc) => Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64")
+/** A plain write (no repair) derived from the arrival's fixture. */
+function plainWrite(arrival: Arrival, edit: (op: HostWrite) => void): HostWrite {
+  const op = structuredClone(hostWriteFixture(arrival))
+  delete op.promoted.repair
+  edit(op)
+  return op
+}
+
+const firstDeclaration = (plan: PromotedRepairPlan) => plan.declarations[0]!
+
+const run = (doc: Y.Doc, ...ops: Array<HostWrite | Op>) => applyOps(doc, ops.map((op) => op as Op), catalog)
 
 describe("FRONT-5168: the resolved repair plan applies with the value", () => {
   for (const arrival of ARRIVALS) {
     it(`${arrival}: declaration, backing slot, link, dispositions and value land together`, () => {
       const doc = arrive(arrival)
       const op = writeOf(arrival, doc)
-      const ids = Object.values((op as any).promoted.repair.ids)[0] as { input: string; links: number[] }
+      const [, ids] = mintedIds(op)
 
-      expect(applyOps(doc, [op], catalog).outcomes[0]).toEqual({ op_id: op.op_id, outcome: "applied" })
+      expect(run(doc, op).outcomes[0]).toEqual({ op_id: op.op_id, outcome: "applied" })
       const { sg, node } = host(project(doc, catalog))
 
-      const declared = sg.inputs.find((i: any) => i.id === ids.input)
+      const declared = sg.inputs.find((i) => i.id === ids.input)
       expect(declared).toEqual({ id: ids.input, name: "noise_seed", type: "INT", linkIds: ids.links })
-      expect(sg.inputs.map((i: any) => i.name)).toEqual([
+      expect(sg.inputs.map((i) => i.name)).toEqual([
         "image", "image_1", "text", "unet_name", "clip_name", "vae_name", "lora_name", "value", "noise_seed",
       ])
-      const seed = sg.nodes.find((n: any) => n.type === "RandomNoise")
+      const seed = sg.nodes.find((n) => n.type === "RandomNoise")!
       expect(seed.inputs).toEqual([
         { localized_name: "noise_seed", name: "noise_seed", type: "INT", widget: { name: "noise_seed" }, link: ids.links[0] },
       ])
       expect(seed.widgets_values).toEqual([424242, "randomize"])
-      expect(sg.links.find((l: any) => l.id === ids.links[0])).toEqual({
+      expect(sg.links.find((l) => l.id === ids.links[0])).toEqual({
         id: ids.links[0], origin_id: -10, origin_slot: 8, target_id: seed.id, target_slot: 0, type: "INT",
       })
       expect(node.inputs.at(-1)).toEqual({ name: "noise_seed", type: "INT", widget: { name: "noise_seed" }, link: null })
@@ -130,9 +129,9 @@ describe("FRONT-5168: the resolved repair plan applies with the value", () => {
     it(`${arrival}: replaying the same op is a byte-identical no-op`, () => {
       const doc = arrive(arrival)
       const op = writeOf(arrival, doc)
-      applyOps(doc, [op], catalog)
+      run(doc, op)
       const before = bytes(doc)
-      expect(applyOps(doc, [op], catalog).outcomes[0]?.outcome).toBe("no-op")
+      expect(run(doc, op).outcomes[0]?.outcome).toBe("no-op")
       expect(bytes(doc)).toBe(before)
     })
 
@@ -145,28 +144,28 @@ describe("FRONT-5168: the resolved repair plan applies with the value", () => {
         op.base_version = 3
         op.value = "synthetic second agent prompt"
       })
-      applyOps(doc, [first], catalog)
-      expect(applyOps(doc, [second], catalog).outcomes[0]?.outcome).toBe("applied")
+      run(doc, first)
+      expect(run(doc, second).outcomes[0]?.outcome).toBe("applied")
       const { sg, node } = host(project(doc, catalog))
-      expect(sg.inputs.filter((i: any) => i.name === "noise_seed")).toHaveLength(1)
+      expect(sg.inputs.filter((i) => i.name === "noise_seed")).toHaveLength(1)
       expect(node.widgets_values).toEqual(["synthetic second agent prompt", ...VALUES.slice(1)])
     })
 
     it(`${arrival}: a repair write and a later plain write converge in both arrival orders`, () => {
       const seedDoc = arrive(arrival)
       const repair = writeOf(arrival, seedDoc)
-      const later = structuredClone(fixture(`agent-host-write-${arrival}.json`))
-      later.op_id = "c".repeat(32)
-      later.stamp = [3, ACTOR]
-      later.base_version = 3
-      later.value = "synthetic later prompt"
-      later.promoted.host_widgets_values = ["synthetic later prompt", ...VALUES.slice(1)]
-      delete later.promoted.repair
+      const later = plainWrite(arrival, (op) => {
+        op.op_id = "c".repeat(32)
+        op.stamp = [3, ACTOR]
+        op.base_version = 3
+        op.value = "synthetic later prompt"
+        op.promoted.host_widgets_values = ["synthetic later prompt", ...VALUES.slice(1)]
+      })
 
       const a = arrive(arrival)
       const b = arrive(arrival)
-      expect(applyOps(a, [repair, later as Op], catalog).outcomes.map((o) => o.outcome)).toEqual(["applied", "applied"])
-      expect(applyOps(b, [later as Op, repair], catalog).outcomes.map((o) => o.outcome)).toEqual(["applied", "lww-dropped"])
+      expect(run(a, repair, later).outcomes.map((o) => o.outcome)).toEqual(["applied", "applied"])
+      expect(run(b, later, repair).outcomes.map((o) => o.outcome)).toEqual(["applied", "lww-dropped"])
       expect(project(b, catalog)).toEqual(project(a, catalog))
       expect(host(project(a, catalog)).node.widgets_values).toEqual(["synthetic later prompt", ...VALUES.slice(1)])
     })
@@ -177,22 +176,22 @@ describe("FRONT-5168: the resolved repair plan applies with the value", () => {
       // sibling widget must win that index whichever op this replica meets first.
       const seedDoc = arrive(arrival)
       const repair = writeOf(arrival, seedDoc)
-      const other = structuredClone(fixture(`agent-host-write-${arrival}.json`))
-      other.op_id = "d".repeat(32)
-      other.actor = "user:human"
-      other.stamp = [stamp, "user:human"]
-      other.base_version = 3
-      other.widget = "unet_name"
-      other.old = VALUES[1]
-      other.value = "synthetic-unet-z.safetensors"
-      other.promoted.value_index = 1
-      other.promoted.host_widgets_values = [VALUES[0], "synthetic-unet-z.safetensors", ...VALUES.slice(2)]
-      delete other.promoted.repair
+      const other = plainWrite(arrival, (op) => {
+        op.op_id = "d".repeat(32)
+        op.actor = "user:human"
+        op.stamp = [stamp, "user:human"]
+        op.base_version = 3
+        op.widget = "unet_name"
+        op.old = VALUES[1]
+        op.value = "synthetic-unet-z.safetensors"
+        op.promoted.value_index = 1
+        op.promoted.host_widgets_values = [VALUES[0], "synthetic-unet-z.safetensors", ...VALUES.slice(2)]
+      })
 
       const a = arrive(arrival)
       const b = arrive(arrival)
-      expect(applyOps(a, [repair, other as Op], catalog).outcomes.map((o) => o.outcome)).toEqual(["applied", "applied"])
-      expect(applyOps(b, [other as Op, repair], catalog).outcomes.map((o) => o.outcome)).toEqual(["applied", "applied"])
+      expect(run(a, repair, other).outcomes.map((o) => o.outcome)).toEqual(["applied", "applied"])
+      expect(run(b, other, repair).outcomes.map((o) => o.outcome)).toEqual(["applied", "applied"])
       expect(project(b, catalog)).toEqual(project(a, catalog))
       expect(host(project(b, catalog)).node.widgets_values).toEqual([VALUES[0], "synthetic-unet-z.safetensors", ...VALUES.slice(2)])
     })
@@ -204,26 +203,26 @@ describe("FRONT-5168: repair plans converge and stay consistent (PR 315 review)"
     it(`${arrival}: a repair that loses LWW still stores the repaired layout, keeping the winning value`, () => {
       const seedDoc = arrive(arrival)
       const repair = writeOf(arrival, seedDoc)
-      const newer = structuredClone(fixture(`agent-host-write-${arrival}.json`))
-      newer.op_id = "e".repeat(32)
-      newer.actor = "user:human"
-      newer.stamp = [5, "user:human"]
-      newer.base_version = 5
-      newer.value = "synthetic human prompt"
-      newer.promoted.host_widgets_values = ["synthetic human prompt", ...VALUES.slice(1, 6)]
-      delete newer.promoted.repair
+      const newer = plainWrite(arrival, (op) => {
+        op.op_id = "e".repeat(32)
+        op.actor = "user:human"
+        op.stamp = [5, "user:human"]
+        op.base_version = 5
+        op.value = "synthetic human prompt"
+        op.promoted.host_widgets_values = ["synthetic human prompt", ...VALUES.slice(1, 6)]
+      })
 
       const a = arrive(arrival)
       const b = arrive(arrival)
-      applyOps(a, [repair, newer as Op], catalog)
-      expect(applyOps(b, [newer as Op, repair], catalog).outcomes.map((o) => o.outcome)).toEqual(["applied", "lww-dropped"])
+      run(a, repair, newer)
+      expect(run(b, newer, repair).outcomes.map((o) => o.outcome)).toEqual(["applied", "lww-dropped"])
       expect(project(b, catalog)).toEqual(project(a, catalog))
       expect(host(project(b, catalog)).node.widgets_values).toEqual(["synthetic human prompt", ...VALUES.slice(1)])
     })
 
     it(`${arrival}: a second op carrying an applied plan with remaining entries writes its value`, () => {
       const doc = arrive(arrival)
-      const keep = (plan: any) => { plan.remaining = [plan.consumed.pop()] }
+      const keep = (plan: PromotedRepairPlan) => { plan.remaining = [plan.consumed.pop()!] }
       const first = writeOf(arrival, doc, keep)
       const second = writeOf(arrival, doc, (plan, op) => {
         keep(plan)
@@ -232,27 +231,28 @@ describe("FRONT-5168: repair plans converge and stay consistent (PR 315 review)"
         op.base_version = 3
         op.value = "synthetic second agent prompt"
       })
-      expect(applyOps(doc, [first], catalog).outcomes[0]?.outcome).toBe("applied")
-      expect(applyOps(doc, [second], catalog).outcomes[0]?.outcome).toBe("applied")
-      expect(host(project(doc, catalog)).node.widgets_values[0]).toBe("synthetic second agent prompt")
+      expect(run(doc, first).outcomes[0]?.outcome).toBe("applied")
+      expect(run(doc, second).outcomes[0]?.outcome).toBe("applied")
+      expect(host(project(doc, catalog)).node.widgets_values?.[0]).toBe("synthetic second agent prompt")
     })
 
     it(`${arrival}: two declarations may not reserve the same created backing slot`, () => {
       const doc = arrive(arrival)
       const op = writeOf(arrival, doc, (plan, op) => {
         const [skip] = plan.skipped.splice(0, 1)
-        const ids = { input: "0f0f0f0f-0000-4000-8000-000000000001", links: [3040688214605078] }
-        op.promoted.repair.ids[`${skip.entry[0]}.${skip.entry[1]}`] = ids
+        const entry: ProxyWidgetEntry = skip!.entry
+        const ids = { input: "0f0f0f0f-0000-4000-8000-000000000001", links: [3040688214605078] as [number] }
+        op.promoted.repair!.ids[`${entry[0]}.${entry[1]}`] = ids
         plan.declarations.push({
-          entry: skip.entry,
+          entry,
           input: { id: ids.input, name: "control_after_generate", type: "COMBO" },
           links: ids.links,
-          backing: { node: skip.entry[0], slot: 0, widget: "control_after_generate", create: true },
+          backing: { node: entry[0], slot: 0, widget: "control_after_generate", create: true },
         })
         op.promoted.host_widgets_values = [...VALUES, "randomize"]
       })
       const before = bytes(doc)
-      const [outcome] = applyOps(doc, [op], catalog).outcomes
+      const [outcome] = run(doc, op).outcomes
       expect(outcome?.outcome === "rejected" ? outcome.reason.code : outcome?.outcome).toBe("promoted_repair_mismatch")
       expect(bytes(doc)).toBe(before)
     })
@@ -260,52 +260,55 @@ describe("FRONT-5168: repair plans converge and stay consistent (PR 315 review)"
 })
 
 describe("FRONT-5168: an incomplete or inconsistent repair is refused without a write", () => {
-  const refusals: Array<[string, string, (plan: any, op: any) => void]> = [
-    ["the ids-only payload (no plan)", "promoted_repair_unresolved", (_plan, op) => { delete op.promoted.repair.plan }],
+  const first = firstDeclaration
+  const refusals: Array<[string, string, PlanEdit]> = [
+    ["the ids-only payload (no plan)", "promoted_repair_unresolved", (_plan, op) => { delete op.promoted.repair!.plan }],
     ["a plan that omits the skipped control", "promoted_repair_mismatch", (plan) => { plan.skipped = [] }],
     ["a plan that omits a consumed entry", "promoted_repair_mismatch", (plan) => { plan.consumed.pop() }],
-    ["a plan that lists an entry twice", "malformed_op", (plan) => { plan.consumed.push(plan.consumed[0]) }],
+    ["a plan that lists an entry twice", "malformed_op", (plan) => { plan.consumed.push(plan.consumed[0]!) }],
     ["a plan with no declaration for the minted ids", "malformed_op", (plan) => {
-      plan.skipped.push({ entry: plan.declarations[0].entry, reason: "missingSubgraphInput" })
+      plan.skipped.push({ entry: first(plan).entry, reason: "missingSubgraphInput" })
       plan.declarations = []
     }],
     ["a backing slot on the companion control", "malformed_op", (plan) => {
-      plan.declarations[0].backing.widget = "control_after_generate"
+      first(plan).backing.widget = "control_after_generate"
     }],
     ["a backing slot on another node", "malformed_op", (plan) => {
-      plan.declarations[0].backing.node = plan.consumed[0][0]
+      first(plan).backing.node = plan.consumed[0]![0]
     }],
-    ["a created slot at the wrong index", "promoted_repair_mismatch", (plan) => { plan.declarations[0].backing.slot = 1 }],
-    ["an existing slot that does not exist", "promoted_repair_mismatch", (plan) => { plan.declarations[0].backing.create = false }],
-    ["a link id that disagrees with repair.ids", "malformed_op", (plan) => { plan.declarations[0].links = [12345] }],
+    ["a created slot at the wrong index", "promoted_repair_mismatch", (plan) => { first(plan).backing.slot = 1 }],
+    ["an existing slot that does not exist", "promoted_repair_mismatch", (plan) => { first(plan).backing.create = false }],
+    ["a link id that disagrees with repair.ids", "malformed_op", (plan) => { first(plan).links = [12345] }],
     ["an input id that disagrees with repair.ids", "malformed_op", (plan) => {
-      plan.declarations[0].input.id = "00000000-0000-4000-8000-000000000000"
+      first(plan).input.id = "00000000-0000-4000-8000-000000000000"
     }],
     ["an input name the definition already declares", "promoted_repair_mismatch", (plan) => {
-      plan.declarations[0].input.name = "text"
+      first(plan).input.name = "text"
     }],
-    ["a missing socket type", "malformed_op", (plan) => { delete plan.declarations[0].input.type }],
+    ["a missing socket type", "malformed_op", (plan) => { delete (first(plan).input as { type?: string }).type }],
     ["a consumed entry no declared input backs", "promoted_repair_mismatch", (plan) => {
-      const control = plan.skipped.pop().entry
-      plan.consumed.push(control)
+      plan.consumed.push(plan.skipped.pop()!.entry)
     }],
     ["values laid out over the unrepaired definition", "promoted_repair_mismatch", (_plan, op) => {
       op.promoted.host_widgets_values = op.promoted.host_widgets_values.slice(0, 6)
     }],
     ["a value_index that is not the written widget", "promoted_repair_mismatch", (_plan, op) => { op.promoted.value_index = 1 }],
-    ["a skip without a reason", "malformed_op", (plan) => { plan.skipped[0].reason = "" }],
+    ["a skip without a reason", "malformed_op", (plan) => { plan.skipped[0]!.reason = "" }],
   ]
+  // https://github.com/Comfy-Org/comfy-multi-player/pull/315#discussion_r5092569307
+  // Each refusal is followed by a valid write in the same batch: the batch
+  // aborts, so neither op is applied or consumed (abort-remainder).
   for (const arrival of ARRIVALS) {
     for (const [name, code, edit] of refusals) {
-      it(`${arrival}: ${name} is refused ${code}`, () => {
+      it(`${arrival}: ${name} is refused ${code} and aborts the rest of the batch`, () => {
         const doc = arrive(arrival)
         const op = writeOf(arrival, doc, edit)
+        const trailing = writeOf(arrival, doc, (_plan, valid) => { valid.op_id = "9".repeat(32) })
         const before = bytes(doc)
         const projected = project(doc, catalog)
-        const [outcome] = applyOps(doc, [op], catalog).outcomes
-        expect(outcome?.outcome).toBe("rejected")
-        expect(outcome?.outcome === "rejected" ? outcome.reason.code : null).toBe(code)
-        expect(bytes(doc)).toBe(before)
+        const outcomes = run(doc, op, trailing).outcomes
+        expect(outcomes.map((o) => (o.outcome === "rejected" ? o.reason.code : o.outcome))).toEqual([code, "batch_aborted"])
+        expectUntouched(doc, before, [op.op_id, trailing.op_id])
         expect(project(doc, catalog)).toEqual(projected)
       })
     }
@@ -313,22 +316,28 @@ describe("FRONT-5168: an incomplete or inconsistent repair is refused without a 
 
   // Complete load only: two instances of one definition. comfy-cli would fork
   // first, and the fork id is not on the wire.
-  it("complete: a repair on a shared definition is refused before any write", () => {
-    const workflow: WorkflowJSON = fixture("workflow.json")
-    const twin = structuredClone(workflow.nodes.find((n: any) => n.id === 62)) as any
-    twin.id = 9062
-    twin.inputs = twin.inputs.map((input: any) => ({ ...input, link: null }))
-    const doc = mint({ ...structuredClone(workflow), nodes: [...structuredClone(workflow.nodes), twin] } as WorkflowJSON, catalog)
+  it("complete: a repair on a shared definition is refused before any write and aborts the rest of the batch", () => {
+    const workflow = workflowFixture()
+    const original = (workflow.nodes as unknown as HostNode[]).find((n) => n.id === 62)!
+    const twin: HostNode = { ...structuredClone(original), id: 9062, inputs: original.inputs.map((input) => ({ ...input, link: null })) }
+    const shared = { ...structuredClone(workflow), nodes: [...structuredClone(workflow.nodes), twin] } as WorkflowJSON
+    const loadImage = {
+      op: "set_widget", op_id: "8".repeat(32), actor: ACTOR, base_version: 2, stamp: [2, ACTOR],
+      node_id: 46, widget: "image", value: "synthetic-other.png", old: "synthetic-left.png",
+    } as unknown as Op
+    expect(run(mint(structuredClone(shared), catalog), loadImage).outcomes[0]?.outcome).toBe("applied")
+
+    const doc = mint(shared, catalog)
     const op = writeOf("complete", doc)
     const before = bytes(doc)
-    const [outcome] = applyOps(doc, [op], catalog).outcomes
-    expect(outcome?.outcome === "rejected" ? outcome.reason.code : outcome?.outcome).toBe("shared_definition_unforked")
-    expect(bytes(doc)).toBe(before)
+    const outcomes = run(doc, op, loadImage).outcomes
+    expect(outcomes.map((o) => (o.outcome === "rejected" ? o.reason.code : o.outcome))).toEqual(["shared_definition_unforked", "batch_aborted"])
+    expectUntouched(doc, before, [op.op_id, "8".repeat(32)])
   })
 })
 
 describe("FRONT-5168: identical repair plans agree on everything they write (PR 315 review, round 2)", () => {
-  const repairAt = (doc: Y.Doc, stamp: number, idChar: string, edit: (plan: any) => void = () => {}): Op =>
+  const repairAt = (doc: Y.Doc, stamp: number, idChar: string, edit: (plan: PromotedRepairPlan) => void = () => {}): HostWrite =>
     writeOf("complete", doc, (plan, op) => {
       edit(plan)
       op.op_id = idChar.repeat(32)
@@ -349,10 +358,10 @@ describe("FRONT-5168: identical repair plans agree on everything they write (PR 
     const late = repairAt(seedDoc, 3, "3")
     const a = arrive("complete")
     const b = arrive("complete")
-    applyOps(a, [early, connect, late], catalog)
-    applyOps(b, [late, connect, early], catalog)
+    run(a, early, connect, late)
+    run(b, late, connect, early)
     expect(project(b, catalog)).toEqual(project(a, catalog))
-    const links = host(project(a, catalog)).sg.links.map((l: any) => l.id)
+    const links = host(project(a, catalog)).sg.links.map((l) => l.id)
     expect(links.indexOf(3040688214605077)).toBeLessThan(links.indexOf(9001))
   })
 
@@ -360,12 +369,12 @@ describe("FRONT-5168: identical repair plans agree on everything they write (PR 
   it("complete: an applied declaration with another label refuses the second plan, in both orders", () => {
     const seedDoc = arrive("complete")
     const plain = repairAt(seedDoc, 1, "1")
-    const labelled = repairAt(seedDoc, 3, "3", (plan) => { plan.declarations[0].input.label = "Seed" })
+    const labelled = repairAt(seedDoc, 3, "3", (plan) => { firstDeclaration(plan).input.label = "Seed" })
     for (const [first, second] of [[plain, labelled], [labelled, plain]] as const) {
       const doc = arrive("complete")
-      expect(applyOps(doc, [first], catalog).outcomes[0]?.outcome).toBe("applied")
+      expect(run(doc, first).outcomes[0]?.outcome).toBe("applied")
       const before = bytes(doc)
-      const [outcome] = applyOps(doc, [second], catalog).outcomes
+      const [outcome] = run(doc, second).outcomes
       expect(outcome?.outcome === "rejected" ? outcome.reason.code : outcome?.outcome).toBe("promoted_repair_mismatch")
       expect(bytes(doc)).toBe(before)
     }
