@@ -150,6 +150,10 @@ import {
   type Op,
   type OperationLinkDestination,
   type OperationLinkState,
+  type PromotedRepairDeclaration,
+  type PromotedRepairPlan,
+  type PromotedRepairSkip,
+  type ProxyWidgetEntry,
   type SetNodeFieldOp,
   type SetWidgetOp,
   type StampKey,
@@ -1803,7 +1807,14 @@ function assertWritableValue(value: unknown, what: string): void {
  * which must be an array covering `value_index`, because it is what a stored
  * array shorter than the index is extended FROM.
  */
-function promotedHostWrite(op: SetWidgetOp): { valueIndex: number; instancePath: string[]; hostValues: unknown[] } | null {
+type ParsedPromotedHostWrite = {
+  valueIndex: number;
+  instancePath: string[];
+  hostValues: unknown[];
+  repair: PromotedRepairPlan | null;
+};
+
+function promotedHostWrite(op: SetWidgetOp): ParsedPromotedHostWrite | null {
   const promoted = (op as { promoted?: unknown }).promoted;
   if (promoted == null) return null;
   if (typeof promoted !== "object" || Array.isArray(promoted)) {
@@ -1842,7 +1853,709 @@ function promotedHostWrite(op: SetWidgetOp): { valueIndex: number; instancePath:
       `set_widget: promoted.instance_path [${instancePath.join(", ")}] does not name node_id ${String(op.node_id)} (expected node_id "${instancePath.join("/")}")`,
     );
   }
-  return { valueIndex: value_index as number, instancePath, hostValues: host_widgets_values };
+  const repair = (promoted as Record<string, unknown>)["repair"];
+  return {
+    valueIndex: value_index as number,
+    instancePath,
+    hostValues: host_widgets_values,
+    repair: repair === undefined ? null : promotedRepairPlan(repair),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// promoted.repair — a legacy proxyWidgets migration applied with the value
+// (ADR-OPS-WIDGET-0041, FRONT-5168)
+// ---------------------------------------------------------------------------
+
+const REPAIR_QUARANTINE_PROPERTY = "proxyWidgetErrorQuarantine";
+const REPAIR_QUARANTINE_VERSION = 1;
+const SUBGRAPH_INPUT_NODE_ID = -10;
+
+function repairMalformed(message: string): never {
+  throw new OpRejectedError("malformed_op", `set_widget: promoted.repair ${message}`);
+}
+
+function repairRefused(message: string): never {
+  throw new OpRejectedError("promoted_repair_mismatch", `set_widget: promoted.repair ${message} (ADR-OPS-WIDGET-0041)`);
+}
+
+function proxyEntryOf(value: unknown, what: string): ProxyWidgetEntry {
+  const valid = Array.isArray(value) &&
+    (value.length === 2 || value.length === 3) &&
+    value.every((part) => typeof part === "string" && part.length > 0);
+  if (!valid) {
+    repairMalformed(`${what} must be a [source node, widget] or [source node, widget, disambiguator] tuple of non-empty strings`);
+  }
+  return [...(value as string[])] as ProxyWidgetEntry;
+}
+
+function proxyEntryKey(entry: readonly unknown[]): string {
+  return JSON.stringify(entry.map(String));
+}
+
+function requireNonEmptyString(record: Record<string, unknown>, field: string, what: string): string {
+  const value = record[field];
+  if (typeof value !== "string" || value.length === 0) repairMalformed(`${what}.${field} must be a non-empty string`);
+  return value;
+}
+
+function parseRepairInput(raw: unknown, what: string): PromotedRepairDeclaration["input"] {
+  if (!isPlainRecord(raw)) repairMalformed(`${what} must be an object`);
+  const id = requireNonEmptyString(raw, "id", what);
+  const name = requireNonEmptyString(raw, "name", what);
+  const type = requireNonEmptyString(raw, "type", what);
+  const label = raw["label"];
+  if (label !== undefined && typeof label !== "string") repairMalformed(`${what}.label must be a string when present`);
+  return label === undefined ? { id, name, type } : { id, name, type, label };
+}
+
+function parseRepairLinks(raw: unknown, what: string): [number] {
+  const valid = Array.isArray(raw) && raw.length === 1 && Number.isSafeInteger(raw[0]) && (raw[0] as number) > 0;
+  if (!valid) repairMalformed(`${what} must hold exactly one positive safe-integer link id`);
+  return [(raw as number[])[0]!];
+}
+
+/**
+ * The backing slot belongs to the entry it resolves. A plan that wires the
+ * declaration to another node or another widget (the companion control, say)
+ * stores the value where the frontend never reads it.
+ */
+function parseRepairBacking(raw: unknown, entry: ProxyWidgetEntry, what: string): PromotedRepairDeclaration["backing"] {
+  if (!isPlainRecord(raw)) repairMalformed(`${what} must be an object`);
+  const { node, slot, widget, create } = raw;
+  if (typeof node !== "string" && typeof node !== "number") repairMalformed(`${what}.node must be a node id`);
+  if (!Number.isInteger(slot) || (slot as number) < 0) repairMalformed(`${what}.slot must be a non-negative integer`);
+  if (typeof widget !== "string") repairMalformed(`${what}.widget must be a string`);
+  if (typeof create !== "boolean") repairMalformed(`${what}.create must be a boolean`);
+  if (String(node) !== entry[0] || widget !== entry[1]) {
+    repairMalformed(`${what} names ${String(node)}.${widget}, not the entry's own source ${entry[0]}.${entry[1]}`);
+  }
+  return { node, slot: slot as number, widget, create };
+}
+
+function requireMintedIds(ids: Record<string, unknown>, declaration: PromotedRepairDeclaration, what: string): void {
+  const key = `${declaration.entry[0]}.${declaration.entry[1]}`;
+  const minted = ids[key];
+  const matches = isPlainRecord(minted) &&
+    minted["input"] === declaration.input.id &&
+    Array.isArray(minted["links"]) &&
+    minted["links"].length === 1 &&
+    minted["links"][0] === declaration.links[0];
+  if (!matches) repairMalformed(`${what} does not match repair.ids['${key}']`);
+}
+
+function parseRepairDeclaration(raw: unknown, ids: Record<string, unknown>, what: string): PromotedRepairDeclaration {
+  if (!isPlainRecord(raw)) repairMalformed(`${what} must be an object`);
+  const entry = proxyEntryOf(raw["entry"], `${what}.entry`);
+  const declaration: PromotedRepairDeclaration = {
+    entry,
+    input: parseRepairInput(raw["input"], `${what}.input`),
+    links: parseRepairLinks(raw["links"], `${what}.links`),
+    backing: parseRepairBacking(raw["backing"], entry, `${what}.backing`),
+  };
+  requireMintedIds(ids, declaration, what);
+  return declaration;
+}
+
+function parseRepairSkip(raw: unknown, what: string): PromotedRepairSkip {
+  if (!isPlainRecord(raw)) repairMalformed(`${what} must be an object`);
+  const entry = proxyEntryOf(raw["entry"], `${what}.entry`);
+  const reason = requireNonEmptyString(raw, "reason", what);
+  if (!Object.hasOwn(raw, "host_value")) return { entry, reason };
+  assertWritableValue(raw["host_value"], `set_widget: promoted.repair ${what}.host_value`);
+  return { entry, reason, host_value: raw["host_value"] };
+}
+
+/** No entry, input id, input name or link id may appear twice in one plan. */
+function requireDistinctPlan(plan: PromotedRepairPlan, ids: Record<string, unknown>): void {
+  const entries = [
+    ...plan.declarations.map((d) => d.entry),
+    ...plan.consumed,
+    ...plan.skipped.map((s) => s.entry),
+    ...(plan.remaining ?? []),
+  ].map(proxyEntryKey);
+  const repeated = entries.find((key, i) => entries.indexOf(key) !== i);
+  if (repeated !== undefined) repairMalformed(`plan lists entry ${repeated} more than once`);
+  for (const field of ["id", "name"] as const) {
+    const values = plan.declarations.map((d) => d.input[field]);
+    if (new Set(values).size !== values.length) repairMalformed(`plan declares one input ${field} twice`);
+  }
+  const links = plan.declarations.map((d) => d.links[0]);
+  if (new Set(links).size !== links.length) repairMalformed("plan reuses a link id");
+  // Every repairable entry comfy-cli minted ids for must be declared, or the
+  // plan omits a declaration the host array already assumes.
+  const declared = new Set(plan.declarations.map((d) => `${d.entry[0]}.${d.entry[1]}`));
+  const undeclared = Object.keys(ids).find((key) => !declared.has(key));
+  if (undeclared !== undefined) repairMalformed(`ids['${undeclared}'] has no declaration in the plan`);
+}
+
+function requireArray(value: unknown, what: string): unknown[] {
+  if (!Array.isArray(value)) repairMalformed(`${what} must be an array`);
+  return value;
+}
+
+/**
+ * The op-only reading of `promoted.repair` (A6: no document read, so the
+ * verdict cannot depend on arrival order). comfy-cli's ids-only payload is
+ * refused here: without the resolved plan the applier would have to guess the
+ * socket type and which legacy entries have a backing slot, and storing the
+ * value without the declaration is the FRONT-5168 edit loss.
+ */
+function promotedRepairPlan(repair: unknown): PromotedRepairPlan {
+  if (!isPlainRecord(repair)) repairMalformed("must be an object");
+  const ids = repair["ids"];
+  if (!isPlainRecord(ids)) repairMalformed("ids must be an object");
+  const plan = repair["plan"];
+  if (plan === undefined) {
+    throw new OpRejectedError(
+      "promoted_repair_unresolved",
+      "set_widget: promoted.repair carries no resolved plan (input name, socket type, backing slot, link and the disposition of every proxyWidgets entry); the host cannot apply the declaration the values assume, so the write is refused rather than stored without it (ADR-OPS-WIDGET-0041)",
+    );
+  }
+  if (!isPlainRecord(plan)) repairMalformed("plan must be an object");
+  const remaining = plan["remaining"] === undefined ? [] : requireArray(plan["remaining"], "plan.remaining");
+  const parsed: PromotedRepairPlan = {
+    declarations: requireArray(plan["declarations"], "plan.declarations")
+      .map((raw, i) => parseRepairDeclaration(raw, ids, `plan.declarations[${String(i)}]`)),
+    consumed: requireArray(plan["consumed"], "plan.consumed")
+      .map((raw, i) => proxyEntryOf(raw, `plan.consumed[${String(i)}]`)),
+    skipped: requireArray(plan["skipped"], "plan.skipped")
+      .map((raw, i) => parseRepairSkip(raw, `plan.skipped[${String(i)}]`)),
+    remaining: remaining.map((raw, i) => proxyEntryOf(raw, `plan.remaining[${String(i)}]`)),
+  };
+  if (parsed.declarations.length === 0) {
+    // comfy-cli attaches a repair only when an entry needs a new input. A plan
+    // with nothing to declare would write skip records with no stamp to order
+    // them by, so two such plans could keep different records by arrival order.
+    repairMalformed("plan declares no input; a repair must declare at least one");
+  }
+  requireDistinctPlan(parsed, ids);
+  return parsed;
+}
+
+type DefinitionInputRecord = Record<string, unknown>;
+
+function slotRecord(value: unknown): Record<string, unknown> | null {
+  if (value instanceof Y.Map) return value.toJSON() as Record<string, unknown>;
+  return isPlainRecord(value) ? value : null;
+}
+
+function slotWidgetName(slot: Record<string, unknown> | null): string | null {
+  const marker = slot?.["widget"];
+  return isPlainRecord(marker) && typeof marker["name"] === "string" ? marker["name"] : null;
+}
+
+function slotNamesWidget(slot: Record<string, unknown> | null, widget: string): boolean {
+  return slot !== null && (slot["name"] === widget || slotWidgetName(slot) === widget);
+}
+
+function inputSlots(node: unknown): unknown[] {
+  const slots = node instanceof Y.Map ? node.get("inputs") : undefined;
+  return slots instanceof Y.Array ? slots.toArray() : [];
+}
+
+/** The definition a repair edits, read once. */
+interface RepairScope {
+  definition: Y.Map<unknown>;
+  definitionId: string;
+  nodes: Y.Map<unknown>;
+  links: Y.Map<unknown>;
+  inputs: DefinitionInputRecord[];
+}
+
+function repairScope(doc: Y.Doc, target: Y.Map<unknown>, catalog?: WidgetCatalog): RepairScope {
+  const definition = resolveDefinition(doc, String(target.get("type") ?? ""));
+  if (definition === null) repairRefused(`targets node ${String(target.get("id"))}, which is not a subgraph instance`);
+  const definitionId = String(definition.get("id"));
+  const instances = countDefinitionInstances(doc, definitionId, catalog);
+  if (instances > 1) {
+    throw new OpRejectedError(
+      "shared_definition_unforked",
+      `set_widget: promoted.repair would edit definition ${definitionId}, which is instantiated ${String(instances)} times; the fork id is not on the wire (schema §5.3)`,
+    );
+  }
+  const nodes = definition.get("nodes");
+  const links = definition.get("links");
+  if (!(nodes instanceof Y.Map) || !(links instanceof Y.Map)) repairRefused(`targets definition ${definitionId}, which has no nodes or links`);
+  const stored = definition.get("inputs");
+  const inputs = Array.isArray(stored) ? stored.map((input) => (isPlainRecord(input) ? input : {})) : [];
+  return { definition, definitionId, nodes, links, inputs };
+}
+
+/**
+ * A declaration the definition already holds (this replica met the same plan
+ * from another op) must be the SAME declaration wired the same way, or two
+ * writers disagree about the definition and neither may win silently.
+ */
+function requireSameDeclaration(scope: RepairScope, existing: DefinitionInputRecord, declaration: PromotedRepairDeclaration): void {
+  const [linkId] = declaration.links;
+  const link = slotRecord(scope.links.get(String(linkId)));
+  const same = existing["name"] === declaration.input.name &&
+    existing["type"] === declaration.input.type &&
+    Array.isArray(existing["linkIds"]) &&
+    existing["linkIds"].includes(linkId) &&
+    link !== null &&
+    String(link["target_id"]) === String(declaration.backing.node) &&
+    link["target_slot"] === declaration.backing.slot;
+  if (!same) {
+    repairRefused(`declares input ${declaration.input.id} as '${declaration.input.name}', but the definition already holds a different input under that id`);
+  }
+}
+
+/**
+ * Checks one declaration's backing slot against the node as the EARLIER
+ * declarations of the same plan leave it: `created` counts slots they append
+ * per node, and `reserved` holds every `node/slot` they already claim, so two
+ * declarations can neither append at the same index nor link the same slot.
+ */
+function requireBackingSlot(
+  scope: RepairScope,
+  declaration: PromotedRepairDeclaration,
+  created: Map<string, string[]>,
+  reserved: Set<string>,
+): void {
+  const { node, slot, widget, create } = declaration.backing;
+  const source = scope.nodes.get(String(node));
+  if (!(source instanceof Y.Map)) repairRefused(`backing node ${String(node)} is not in definition ${scope.definitionId}`);
+  const reservation = JSON.stringify([String(node), slot]);
+  if (reserved.has(reservation)) repairRefused(`backs two declarations with slot ${String(slot)} on node ${String(node)}`);
+  reserved.add(reservation);
+  const slots = inputSlots(source);
+  if (create) {
+    const appended = created.get(String(node)) ?? [];
+    const expected = slots.length + appended.length;
+    if (slot !== expected) repairRefused(`creates backing slot ${String(slot)} on node ${String(node)}, which will have ${String(expected)} inputs`);
+    if (appended.includes(widget) || slots.some((entry) => slotNamesWidget(slotRecord(entry), widget))) {
+      repairRefused(`creates a backing slot for '${widget}' on node ${String(node)}, which already has one`);
+    }
+    created.set(String(node), [...appended, widget]);
+    return;
+  }
+  const record = slotRecord(slots[slot]);
+  if (record === null) repairRefused(`backing slot ${String(slot)} does not exist on node ${String(node)}`);
+  if (!slotNamesWidget(record, widget)) repairRefused(`backing slot ${String(slot)} on node ${String(node)} is '${String(record["name"])}', not '${widget}'`);
+  if (record["link"] != null) repairRefused(`backing slot ${String(slot)} on node ${String(node)} is already linked`);
+}
+
+/**
+ * The declarations that still need writing (`pending`) and the ones the
+ * definition already holds (`matched`); throws on any that cannot land.
+ */
+function pendingDeclarations(
+  scope: RepairScope,
+  plan: PromotedRepairPlan,
+): { pending: PromotedRepairDeclaration[]; matched: PromotedRepairDeclaration[] } {
+  const pending: PromotedRepairDeclaration[] = [];
+  const matched: PromotedRepairDeclaration[] = [];
+  const created = new Map<string, string[]>();
+  const reserved = new Set<string>();
+  for (const declaration of plan.declarations) {
+    const existing = scope.inputs.find((input) => input["id"] === declaration.input.id);
+    if (existing !== undefined) {
+      requireSameDeclaration(scope, existing, declaration);
+      matched.push(declaration);
+      continue;
+    }
+    if (scope.inputs.some((input) => input["name"] === declaration.input.name)) {
+      repairRefused(`declares '${declaration.input.name}', which definition ${scope.definitionId} already declares under another id`);
+    }
+    const [linkId] = declaration.links;
+    if (scope.links.has(String(linkId))) repairRefused(`link ${String(linkId)} already exists in definition ${scope.definitionId}`);
+    requireBackingSlot(scope, declaration, created, reserved);
+    pending.push(declaration);
+  }
+  return { pending, matched };
+}
+
+/**
+ * Matching plans arrive in any order, and the first one to land writes the
+ * repair link (with its own order stamp), the input label and the skip
+ * records. A matching plan with an earlier stamp takes those over: it moves
+ * the link's order stamp down and rewrites the label and its own skip
+ * records, so every replica keeps the earliest matching plan's fields (KA-4),
+ * even when the value lost LWW. Runs in the write phase only, so a refused
+ * plan stays byte-identical.
+ */
+function reconcileMatchedRepair(
+  doc: Y.Doc,
+  op: SetWidgetOp,
+  scope: RepairScope,
+  plan: PromotedRepairPlan,
+  matched: PromotedRepairDeclaration[],
+  target: Y.Map<unknown>,
+): void {
+  const stamps = stampsMap(doc);
+  const key = stampKey(op);
+  const earlier = matched.filter((declaration) => {
+    const recorded = stamps.get(JSON.stringify(["interior_link_order", scope.definitionId, String(declaration.links[0])]));
+    return Array.isArray(recorded) && compareStampKeys(key, recorded as StampKey) < 0;
+  });
+  if (earlier.length === 0) return;
+  const stored = scope.definition.get("inputs");
+  const inputs: unknown[] = Array.isArray(stored) ? structuredClone(stored) : [];
+  for (const declaration of earlier) {
+    recordInteriorLinkOrder(scope.definition, stamps, String(declaration.links[0]), key);
+    const at = inputs.findIndex((input) => isPlainRecord(input) && input["id"] === declaration.input.id);
+    const rest = Object.fromEntries(Object.entries(inputs[at] as Record<string, unknown>).filter(([field]) => field !== "label"));
+    inputs[at] = declaration.input.label === undefined ? rest : { ...rest, label: declaration.input.label };
+    relabelHostInput(target, declaration);
+  }
+  if (JSON.stringify(inputs) !== JSON.stringify(stored)) mset(scope.definition, "inputs", inputs);
+  const properties = target.get("properties");
+  const quarantine = isPlainRecord(properties) && Array.isArray(properties[REPAIR_QUARANTINE_PROPERTY])
+    ? properties[REPAIR_QUARANTINE_PROPERTY].filter(isPlainRecord)
+    : [];
+  const next = quarantine.map((record) => {
+    const original = record["originalEntry"];
+    const skip = Array.isArray(original) ? plan.skipped.find((s) => proxyEntryKey(s.entry) === proxyEntryKey(original)) : undefined;
+    return skip === undefined ? record : quarantineRecord(skip);
+  });
+  if (JSON.stringify(next) !== JSON.stringify(quarantine)) {
+    mset(target, "properties", { ...structuredClone(properties as Record<string, unknown>), [REPAIR_QUARANTINE_PROPERTY]: next });
+  }
+}
+
+function quarantineRecord(skip: PromotedRepairSkip): Record<string, unknown> {
+  return {
+    originalEntry: [...skip.entry],
+    reason: skip.reason,
+    attemptedAtVersion: REPAIR_QUARANTINE_VERSION,
+    ...(Object.hasOwn(skip, "host_value") ? { hostValue: structuredClone(skip.host_value) } : {}),
+  };
+}
+
+/** Rebuild the host input in `writeHostInput`'s key order with this declaration's label. */
+function relabelHostInput(target: Y.Map<unknown>, declaration: PromotedRepairDeclaration): void {
+  const inputs = target.get("inputs");
+  if (!(inputs instanceof Y.Array)) return;
+  const at = inputs.toArray().findIndex((entry) => slotRecord(entry)?.["name"] === declaration.input.name);
+  if (at < 0) return;
+  const current = slotRecord(inputs.get(at)) ?? {};
+  if (current["label"] === declaration.input.label) return;
+  const input = new Y.Map<unknown>();
+  if (declaration.input.label !== undefined) input.set("label", declaration.input.label);
+  for (const [field, value] of Object.entries(current)) if (field !== "label") input.set(field, structuredClone(value));
+  adel(inputs, at);
+  inputs.insert(at, [input]);
+}
+
+/**
+ * The plan must account for every legacy entry the host still carries. A plan
+ * that omits one leaves it to be migrated again by a later reader, possibly
+ * against another layout, so it is refused whole. Returns whether the host's
+ * properties need rewriting.
+ */
+function requireCompleteDispositions(target: Y.Map<unknown>, plan: PromotedRepairPlan, pending: number): boolean {
+  const properties = target.get("properties");
+  const proxyWidgets = isPlainRecord(properties) && Array.isArray(properties["proxyWidgets"]) ? properties["proxyWidgets"] : [];
+  const planned = [
+    ...plan.declarations.map((d) => d.entry),
+    ...plan.consumed,
+    ...plan.skipped.map((s) => s.entry),
+    ...(plan.remaining ?? []),
+  ].map(proxyEntryKey).sort(codePointCompare);
+  const carried = proxyWidgets
+    .map((entry) => (Array.isArray(entry) ? proxyEntryKey(entry) : JSON.stringify(entry)))
+    .sort(codePointCompare);
+  const host = String(target.get("id"));
+  if (carried.length === 0) {
+    if (pending > 0) repairRefused(`declares ${String(pending)} inputs, but host ${host} carries no proxyWidgets entries to migrate`);
+    return false;
+  }
+  // Already applied: the host carries exactly the plan's `remaining` entries
+  // and every declaration is in place, so only the value is left to write.
+  const left = (plan.remaining ?? []).map(proxyEntryKey).sort(codePointCompare);
+  if (pending === 0 && left.length > 0 && JSON.stringify(left) === JSON.stringify(carried)) return false;
+  if (JSON.stringify(planned) !== JSON.stringify(carried)) {
+    repairRefused(`accounts for ${String(planned.length)} proxyWidgets entries, but host ${host} carries ${String(carried.length)} different ones; every entry needs a disposition`);
+  }
+  return true;
+}
+
+/** Which interior widget each definition input drives once the plan lands, read without writing. */
+function repairedWidgetBacking(scope: RepairScope, pending: PromotedRepairDeclaration[]) {
+  const linkTarget = (linkId: unknown): { node: string; slot: number } | null => {
+    const planned = pending.find((d) => d.links[0] === linkId);
+    if (planned) return { node: String(planned.backing.node), slot: planned.backing.slot };
+    const link = slotRecord(scope.links.get(String(linkId)));
+    return link === null || typeof link["target_slot"] !== "number"
+      ? null
+      : { node: String(link["target_id"]), slot: link["target_slot"] };
+  };
+  const widgetAt = (at: { node: string; slot: number }): string | null => {
+    const planned = pending.find((d) => String(d.backing.node) === at.node && d.backing.slot === at.slot);
+    if (planned) return planned.backing.widget;
+    return slotWidgetName(slotRecord(inputSlots(scope.nodes.get(at.node))[at.slot]));
+  };
+  const inputs: DefinitionInputRecord[] = [
+    ...scope.inputs,
+    ...pending.map((d) => ({ id: d.input.id, name: d.input.name, type: d.input.type, linkIds: [d.links[0]] })),
+  ];
+  return inputs.map((input) => {
+    const ids: unknown[] = Array.isArray(input["linkIds"]) ? input["linkIds"] : [];
+    for (const id of ids) {
+      const at = linkTarget(id);
+      const widget = at === null ? null : widgetAt(at);
+      if (at !== null && widget !== null) return { name: String(input["name"]), node: at.node, widget };
+    }
+    return { name: String(input["name"]), node: null, widget: null };
+  });
+}
+
+/**
+ * Consumed entries must be backed by a declared input, and the value must be
+ * laid out over the repaired definition: one entry per widget-backed input,
+ * with the written widget at `value_index`.
+ */
+function requireRepairedLayout(
+  op: SetWidgetOp,
+  promoted: ParsedPromotedHostWrite,
+  plan: PromotedRepairPlan,
+  scope: RepairScope,
+  pending: PromotedRepairDeclaration[],
+): string[] {
+  const backing = repairedWidgetBacking(scope, pending);
+  for (const entry of plan.consumed) {
+    if (!backing.some((b) => b.node === entry[0] && b.widget === entry[1])) {
+      repairRefused(`marks ${entry[0]}.${entry[1]} consumed, but no declared input of definition ${scope.definitionId} is backed by it`);
+    }
+  }
+  const widgetInputs = backing.filter((b) => b.widget !== null).map((b) => b.name);
+  if (widgetInputs.length !== promoted.hostValues.length) {
+    repairRefused(`host_widgets_values has ${String(promoted.hostValues.length)} entries, but the repaired definition has ${String(widgetInputs.length)} widget-backed inputs`);
+  }
+  if (widgetInputs[promoted.valueIndex] !== op.widget) {
+    repairRefused(`value_index ${String(promoted.valueIndex)} is '${String(widgetInputs[promoted.valueIndex])}' on the repaired definition, not '${op.widget}'`);
+  }
+  return widgetInputs;
+}
+
+function writeBackingSlot(source: Y.Map<unknown>, declaration: PromotedRepairDeclaration): void {
+  const [linkId] = declaration.links;
+  let slots = source.get("inputs");
+  if (!(slots instanceof Y.Array)) {
+    slots = new Y.Array<unknown>();
+    mset(source, "inputs", slots);
+  }
+  const array = slots as Y.Array<unknown>;
+  const { slot, widget, create } = declaration.backing;
+  if (create) {
+    const created = new Y.Map<unknown>();
+    created.set("localized_name", widget);
+    created.set("name", widget);
+    created.set("type", declaration.input.type);
+    created.set("widget", { name: widget });
+    created.set("link", linkId);
+    apush(array, created);
+    return;
+  }
+  const existing = array.get(slot);
+  if (existing instanceof Y.Map) {
+    if (slotWidgetName(slotRecord(existing)) === null) mset(existing, "widget", { name: widget });
+    mset(existing, "link", linkId);
+    return;
+  }
+  adel(array, slot);
+  array.insert(slot, [{ ...(slotRecord(existing) ?? {}), widget: { name: widget }, link: linkId }]);
+}
+
+function writeHostInput(target: Y.Map<unknown>, declaration: PromotedRepairDeclaration): void {
+  let inputs = target.get("inputs");
+  if (!(inputs instanceof Y.Array)) {
+    inputs = new Y.Array<unknown>();
+    mset(target, "inputs", inputs);
+  }
+  const array = inputs as Y.Array<unknown>;
+  if (array.toArray().some((entry) => slotRecord(entry)?.["name"] === declaration.input.name)) {
+    // A host that already serializes the input takes the plan's label, as a
+    // later earlier-stamped plan would (reconcileMatchedRepair), so both
+    // arrival orders agree.
+    relabelHostInput(target, declaration);
+    return;
+  }
+  const input = new Y.Map<unknown>();
+  if (declaration.input.label !== undefined) input.set("label", declaration.input.label);
+  input.set("name", declaration.input.name);
+  input.set("type", declaration.input.type);
+  input.set("widget", { name: declaration.input.name });
+  input.set("link", null);
+  apush(array, input);
+}
+
+/** The definition half of the repair: inputs, boundary links, backing slots, link order. */
+function writeRepairDeclarations(doc: Y.Doc, op: SetWidgetOp, scope: RepairScope, pending: PromotedRepairDeclaration[], target: Y.Map<unknown>): void {
+  const stamps = stampsMap(doc);
+  const key = stampKey(op);
+  const stored = scope.definition.get("inputs");
+  const inputs: unknown[] = Array.isArray(stored) ? structuredClone(stored) : [];
+  for (const declaration of pending) {
+    const [linkId] = declaration.links;
+    const source = scope.nodes.get(String(declaration.backing.node)) as Y.Map<unknown>;
+    writeBackingSlot(source, declaration);
+    const { label, ...input } = declaration.input;
+    inputs.push({ ...input, linkIds: [linkId], ...(label === undefined ? {} : { label }) });
+    mset(scope.links, String(linkId), {
+      id: linkId,
+      origin_id: SUBGRAPH_INPUT_NODE_ID,
+      origin_slot: inputs.length - 1,
+      target_id: source.get("id") as NodeId,
+      target_slot: declaration.backing.slot,
+      type: declaration.input.type,
+    });
+    recordInteriorLinkOrder(scope.definition, stamps, String(linkId), key);
+    writeHostInput(target, declaration);
+  }
+  mset(scope.definition, "inputs", inputs);
+  const state = scope.definition.get("state");
+  const highest = Math.max(...pending.map((d) => d.links[0]));
+  if (isPlainRecord(state) && highest > (typeof state["lastLinkId"] === "number" ? state["lastLinkId"] : 0)) {
+    mset(scope.definition, "state", { ...structuredClone(state), lastLinkId: highest });
+  }
+}
+
+/** The host half: consumed and declared entries leave `proxyWidgets`; skipped ones are quarantined. */
+function writeRepairProperties(target: Y.Map<unknown>, plan: PromotedRepairPlan): void {
+  const next = structuredClone(target.get("properties") as Record<string, unknown>);
+  const stored = next[REPAIR_QUARANTINE_PROPERTY];
+  // A record already stored for a skipped entry (from an external document:
+  // the entry is still in proxyWidgets, so no plan wrote it) is replaced by the
+  // plan's, as reconcileMatchedRepair replaces it, so arrival order cannot
+  // decide which record survives.
+  const skips = new Map(plan.skipped.map((skip) => [proxyEntryKey(skip.entry), skip]));
+  const quarantine = (Array.isArray(stored) ? stored.filter(isPlainRecord) : []).map((record) => {
+    const original = record["originalEntry"];
+    const skip = Array.isArray(original) ? skips.get(proxyEntryKey(original)) : undefined;
+    if (skip === undefined) return record;
+    skips.delete(proxyEntryKey(original as unknown[]));
+    return quarantineRecord(skip);
+  });
+  for (const skip of skips.values()) quarantine.push(quarantineRecord(skip));
+  if (quarantine.length > 0) next[REPAIR_QUARANTINE_PROPERTY] = quarantine;
+  const remaining = plan.remaining ?? [];
+  if (remaining.length > 0) next["proxyWidgets"] = remaining.map((entry) => [...entry]);
+  else delete next["proxyWidgets"];
+  mset(target, "properties", next);
+}
+
+/**
+ * Read the document and decide, BEFORE any write, how the plan lands. Every
+ * refusal is thrown from here, so a refused plan leaves the document
+ * byte-identical (KA-4). It reads mutable state, so the verdict sits below the
+ * delete-wins return like every other document-reading check (A6). The
+ * returned writer reports whether it changed anything.
+ */
+function preparePromotedRepair(
+  doc: Y.Doc,
+  op: SetWidgetOp,
+  promoted: ParsedPromotedHostWrite,
+  plan: PromotedRepairPlan,
+  target: Y.Map<unknown>,
+  catalog?: WidgetCatalog,
+): { write: () => boolean; layout: string[] } {
+  const scope = repairScope(doc, target, catalog);
+  const { pending, matched } = pendingDeclarations(scope, plan);
+  const rewriteProperties = requireCompleteDispositions(target, plan, pending.length);
+  const layout = requireRepairedLayout(op, promoted, plan, scope, pending);
+  return {
+    layout,
+    write: () => {
+      if (matched.length > 0) reconcileMatchedRepair(doc, op, scope, plan, matched, target);
+      if (pending.length > 0) writeRepairDeclarations(doc, op, scope, pending, target);
+      if (rewriteProperties) writeRepairProperties(target, plan);
+      return pending.length > 0 || rewriteProperties;
+    },
+  };
+}
+
+/**
+ * The array a repair stores: the writer's materialization over the repaired
+ * layout, except at an index whose promoted widget already has its own
+ * register on this host. A repair stamps only its own widget, so a sibling
+ * write that arrives after it always lands; keeping the stored sibling value
+ * here gives the same result when the sibling write arrived first, whatever
+ * the two stamps. Declarations append to the definition, so a stored index
+ * keeps naming the same input after the repair. Without this the replicas
+ * diverge on a concurrent sibling edit.
+ */
+function repairedHostValues(
+  target: Y.Map<unknown>,
+  op: SetWidgetOp,
+  promoted: ParsedPromotedHostWrite,
+  layout: string[],
+  stamps: Y.Map<unknown>,
+): unknown[] {
+  const next = structuredClone(promoted.hostValues);
+  const current = target.get(OPAQUE_WIDGETS_KEY);
+  if (!Array.isArray(current)) return next;
+  const shared = Math.min(current.length, next.length);
+  for (let i = 0; i < shared; i++) {
+    if (i === promoted.valueIndex) continue;
+    const sibling = stampTargetKey({ ...op, widget: layout[i]!, widget_occurrence: 0 } as SetWidgetOp);
+    if (stamps.get(sibling) != null) next[i] = structuredClone(current[i]);
+  }
+  return next;
+}
+
+/**
+ * A host write carrying a repair: validate, write the repair, then the value.
+ * Returns `null` when the repair was already in place, so the ordinary
+ * positional path writes the value.
+ */
+function applyRepairedHostWrite(
+  doc: Y.Doc,
+  op: SetWidgetOp,
+  promoted: ParsedPromotedHostWrite,
+  plan: PromotedRepairPlan,
+  target: Y.Map<unknown>,
+  storage: HostWriteStorage,
+  write: { stamps: Y.Map<unknown>; targetKey: string; key: StampKey; lwwDropped: boolean },
+  catalog?: WidgetCatalog,
+): SuccessfulOutcome | null {
+  if (storage !== "positional") {
+    throw new OpRejectedError(
+      "promoted_repair_mismatch",
+      `set_widget: promoted.repair targets node ${String(target.get("id"))}, whose values are name-addressed, not a subgraph instance (ADR-OPS-WIDGET-0041)`,
+    );
+  }
+  const prepared = preparePromotedRepair(doc, op, promoted, plan, target, catalog);
+  const hostValues = repairedHostValues(target, op, promoted, prepared.layout, write.stamps);
+  const repaired = prepared.write();
+  // The repair is structural and idempotent, so it lands whatever the value's
+  // LWW verdict: a replica that meets a later write first must still reach the
+  // same definition when this one arrives (comfy-cli runs its migration
+  // unconditionally for the same reason).
+  if (write.lwwDropped) {
+    // The value lost, but the layout still changed: store the repaired array
+    // with the winning value kept at its index (its stamp is untouched), so
+    // this replica matches one that met the repair before the newer write.
+    if (repaired) {
+      const current = target.get(OPAQUE_WIDGETS_KEY);
+      const winning = Array.isArray(current) && promoted.valueIndex < current.length
+        ? current[promoted.valueIndex]
+        : hostValues[promoted.valueIndex];
+      writeOpaqueHostValues(target, hostValues, promoted.valueIndex, winning);
+    }
+    return "lww-dropped";
+  }
+  if (!repaired) return null;
+  // The stored array was laid out over the definition BEFORE the repair;
+  // comfy-cli's materialization is the array over the repaired one.
+  writeOpaqueHostValues(target, hostValues, promoted.valueIndex, op.value);
+  mset(write.stamps, write.targetKey, write.key);
+  return "applied";
+}
+
+/**
+ * Store a host array with the written value at its index. First conversion
+ * retires the empty name-keyed map so the node carries exactly one storage key
+ * (`widgetStorageOf` reads the opaque key first either way; this keeps the
+ * layout honest rather than shadowed).
+ */
+function writeOpaqueHostValues(target: Y.Map<unknown>, next: unknown[], valueIndex: number, value: unknown): void {
+  next[valueIndex] = structuredClone(value);
+  const widgets = target.get("widgets");
+  if (widgets instanceof Y.Map && widgets.size === 0) mdel(target, "widgets");
+  mset(target, OPAQUE_WIDGETS_KEY, next);
 }
 
 /** How a promoted host write must land on the instance it resolved to (Amendment A15). */
@@ -1961,11 +2674,12 @@ function requirePromotedFormAgreement(
 function applyPromotedHostWrite(
   doc: Y.Doc,
   op: SetWidgetOp,
-  promoted: NonNullable<ReturnType<typeof promotedHostWrite>>,
+  promoted: ParsedPromotedHostWrite,
   stamps: Y.Map<unknown>,
   targetKey: string,
   key: StampKey,
   catalog?: WidgetCatalog,
+  lwwDropped = false,
 ): SuccessfulOutcome {
   const resolution = resolveInteriorNode(
     doc,
@@ -1974,9 +2688,13 @@ function applyPromotedHostWrite(
     op.node_incarnation ?? LEGACY_NODE_INCARNATION,
     false,
   );
-  if (resolution === null) return "no-op"; // no live or retained canonical route
+  if (resolution === null) return lwwDropped ? "lww-dropped" : "no-op"; // no live or retained canonical route
   const target = resolution.node;
   const storage = hostWriteStorage(target, catalog);
+  if (promoted.repair !== null) {
+    const outcome = applyRepairedHostWrite(doc, op, promoted, promoted.repair, target, storage, { stamps, targetKey, key, lwwDropped }, catalog);
+    if (outcome !== null) return outcome;
+  }
   switch (storage) {
     case "named":
       {
@@ -1993,18 +2711,8 @@ function applyPromotedHostWrite(
     case "positional": {
       const current = target.get(OPAQUE_WIDGETS_KEY);
       const next: unknown[] = Array.isArray(current) ? structuredClone(current) : [];
-      if (next.length <= promoted.valueIndex) {
-        for (let i = next.length; i < promoted.hostValues.length; i++) {
-          next.push(structuredClone(promoted.hostValues[i]));
-        }
-      }
-      next[promoted.valueIndex] = structuredClone(op.value);
-      // First conversion: retire the empty name-keyed map so the node carries
-      // exactly one storage key (`widgetStorageOf` reads the opaque key first
-      // either way; this keeps the layout honest rather than shadowed).
-      const widgets = target.get("widgets");
-      if (widgets instanceof Y.Map && widgets.size === 0) mdel(target, "widgets");
-      mset(target, OPAQUE_WIDGETS_KEY, next);
+      if (next.length <= promoted.valueIndex) next.push(...structuredClone(promoted.hostValues.slice(next.length)));
+      writeOpaqueHostValues(target, next, promoted.valueIndex, op.value);
       mset(stamps, targetKey, key);
       return "applied";
     }
@@ -2082,7 +2790,11 @@ function applySetWidget(doc: Y.Doc, op: SetWidgetOp, catalog?: WidgetCatalog): S
     ]);
   const prior = stamps.get(targetKey) as StampKey | undefined;
   const key = stampKey(op);
-  if (prior != null && compareStampKeys(key, prior) <= 0) return "lww-dropped";
+  const dropped = prior != null && compareStampKeys(key, prior) <= 0;
+  if (promoted !== null && promoted.repair !== null) {
+    return applyPromotedHostWrite(doc, op, promoted, stamps, targetKey, key, catalog, dropped);
+  }
+  if (dropped) return "lww-dropped";
 
   if (promoted !== null) {
     return applyPromotedHostWrite(doc, op, promoted, stamps, targetKey, key, catalog);

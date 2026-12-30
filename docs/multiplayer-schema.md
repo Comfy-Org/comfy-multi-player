@@ -2050,7 +2050,9 @@ writes the host value only — the definition is left unrepaired and the two
 implementations then project different definitions for such a document. No
 shipped template in the corpus carries a legacy proxy entry (the z-image
 session has no `repair`), so nothing pins it yet; implementing it is a
-follow-up amendment, not a silent extension of this one.
+follow-up amendment, not a silent extension of this one. **Superseded by
+Amendment A28** (ADR-OPS-WIDGET-0041): the repair now carries the writer's
+resolved plan and applies with the value, and the ids-only payload is refused.
 
 ### A mint defect this fixture exposed, fixed alongside
 
@@ -2629,3 +2631,19 @@ So one autogrow connect or one subgraph-instance delete made the floor unreadabl
 `observedDocCounter()` now passes over `__stamps` rows whose key begins with either tag and whose value has the shape the applier stores there (a string for `interior_route`; an array whose first element is not a number for `grow_request`, whose rows are `[name, widget, isInputcount]` with the grow's widget stored as sent). A companion-keyed row holding anything else is read as an ordinary row, so a counter can never hide behind a companion-looking key. The tags are `GROW_REQUEST_TAG` and `INTERIOR_ROUTE_TAG` in `doc.ts`, shared with the applier's key builders, and are matched on the canonical `JSON.stringify` key prefix. Every other row is validated exactly as §1.6 says, so the default read still fails closed. `__clock_reservations` rows are never skipped. The counters those operations carry are still counted through their own stamps (`["grow", …]`, `["node", …]`).
 
 A producer that must keep minting rather than refuse may call `observedDocCounter(doc, { skipMalformed: true })`. It returns `{ counter, skipped }`: the maximum over the readable counters of both ledgers, and the number of malformed rows (companion rows are not counted). A malformed row whose first element is still a valid counter raises the floor: over-estimating the floor is safe, under-estimating it would let the producer mint under a counter already in the document. A caller that sees `skipped > 0` should log it. An unreadable `__clock_reservations` root counts as one skipped entry in this mode, since the winning counters live in `__stamps`; an unreadable schema or `__stamps` root still throws. The strict read and `DocDerivedLamportClockStore` refuse both. `DocDerivedLamportClockStore` keeps the strict read.
+
+## Amendment A28 — 2026-12-27 — `promoted.repair` carries the resolved plan (no schema change)
+
+Resolves the A15 OPEN item. Contract and reasoning:
+[ADR-OPS-WIDGET-0041](adr/OPS-WIDGET-0041-promoted-repair-carries-the-resolved-plan.md). A promoted
+host write with `promoted.repair` must carry `repair.plan`: one declaration per repairable entry
+(input id, name, socket type, one link id, backing slot) and a disposition for every other
+`proxyWidgets` entry (consumed, skipped with a reason, or remaining). Every check runs before the first
+write. The applier then writes the definition input, the boundary link, the backing slot, the host
+input, the host's `proxyWidgets` and `proxyWidgetErrorQuarantine`, and the host array (comfy-cli's
+materialization over the repaired definition) in one transaction. New rejection codes:
+`promoted_repair_unresolved` (no plan; comfy-cli's ids-only payload) and `promoted_repair_mismatch`
+(the plan does not fit the document). Op-only plan defects are `malformed_op`. The structural half is
+idempotent and lands even when the value loses LWW. No root, no per-node key, and no `SCHEMA_VERSION`
+bump. Guarded by `test/front5168-promoted-repair-plan.test.ts` and
+`test/front5168-promoted-repair.contract.test.ts`.

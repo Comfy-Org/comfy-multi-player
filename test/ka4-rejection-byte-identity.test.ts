@@ -732,6 +732,52 @@ function dynamicGroupFormCase(): { doc: Y.Doc; op: Op; catalog?: WidgetCatalog; 
   };
 }
 
+/**
+ * `promoted.repair` (ADR-OPS-WIDGET-0041): a host write on subgraph instance 6.
+ * Without a plan it is refused op-only; with a plan whose values do not fit the
+ * definition it is refused after reading the document. The full matrix lives
+ * in `test/front5168-promoted-repair-plan.test.ts`.
+ */
+function promotedRepairCase(
+  plan: unknown,
+  code: string,
+  ids: Record<string, unknown> = {},
+): { doc: Y.Doc; op: Op; catalog?: WidgetCatalog; code: string } {
+  return {
+    doc: mint(baseWorkflow(), catalog),
+    op: {
+      op: "set_widget",
+      ...env(),
+      node_id: 6,
+      widget: "text",
+      value: "CORRUPTION",
+      promoted: {
+        value_index: 0,
+        host_widgets_values: ["CORRUPTION"],
+        repair: { ids, ...(plan === undefined ? {} : { plan }) },
+      },
+    } as unknown as Op,
+    catalog,
+    code,
+  };
+}
+const promotedRepairUnresolvedCase = () => promotedRepairCase(undefined, "promoted_repair_unresolved");
+// A well-formed plan whose backing node is not in the definition: refused
+// after reading the document (a plan must declare at least one input).
+const promotedRepairMismatchCase = () => {
+  const minted = { input: "0f0f0f0f-0000-4000-8000-0000000000aa", links: [777] };
+  return promotedRepairCase({
+    declarations: [{
+      entry: ["999", "seed"],
+      input: { id: minted.input, name: "seed", type: "INT" },
+      links: minted.links,
+      backing: { node: "999", slot: 0, widget: "seed", create: true },
+    }],
+    consumed: [],
+    skipped: [],
+  }, "promoted_repair_mismatch", { "999.seed": minted });
+};
+
 const FIXTURE_CASES = [
   ["add_node without a catalog", catalogRequiredCase],
   ["promoted host write without a catalog", promotedCatalogRequiredCase],
@@ -740,6 +786,8 @@ const FIXTURE_CASES = [
   ["define_subgraph whose root id collides with a nested definition", definitionConflictCase],
   ["set_widget DynamicGroup count below the group minimum", dynamicGroupCountCase],
   ["set_widget DynamicGroup count change under a declared form", dynamicGroupFormCase],
+  ["promoted host write whose repair carries no resolved plan", promotedRepairUnresolvedCase],
+  ["promoted host write whose values do not fit the repaired definition", promotedRepairMismatchCase],
 ] as const;
 
 describe("KA-4: the rejection codes that need their own fixture", () => {
@@ -792,6 +840,8 @@ const ALL_REJECTION_CODES = [
   "definition_conflict",
   "dynamic_group_count_out_of_range",
   "dynamic_group_form_mismatch",
+  "promoted_repair_unresolved",
+  "promoted_repair_mismatch",
 ] as const;
 
 // These require an already-consumed op_id or an intentionally deep payload;
