@@ -294,6 +294,12 @@ describe("FRONT-5168: an incomplete or inconsistent repair is refused without a 
     }],
     ["a value_index that is not the written widget", "promoted_repair_mismatch", (_plan, op) => { op.promoted.value_index = 1 }],
     ["a skip without a reason", "malformed_op", (plan) => { plan.skipped[0]!.reason = "" }],
+    // https://github.com/Comfy-Org/comfy-multi-player/pull/315#discussion_r5092991081
+    ["a skip-only plan with no ids", "malformed_op", (plan, op) => {
+      op.promoted.repair!.ids = {}
+      plan.skipped.push({ entry: firstDeclaration(plan).entry, reason: "missingSubgraphInput" })
+      plan.declarations = []
+    }],
   ]
   // https://github.com/Comfy-Org/comfy-multi-player/pull/315#discussion_r5092569307
   // Each refusal is followed by a valid write in the same batch: the batch
@@ -363,6 +369,22 @@ describe("FRONT-5168: identical repair plans agree on everything they write (PR 
     expect(project(b, catalog)).toEqual(project(a, catalog))
     const links = host(project(a, catalog)).sg.links.map((l) => l.id)
     expect(links.indexOf(3040688214605077)).toBeLessThan(links.indexOf(9001))
+  })
+
+  // https://github.com/Comfy-Org/comfy-multi-player/pull/315#discussion_r5092991072
+  it("complete: a host input that already carries a label takes the plan's label in both orders", () => {
+    const workflow = workflowFixture()
+    const hostNode = (workflow.nodes as unknown as HostNode[]).find((n) => n.id === 62)!
+    hostNode.inputs.push({ label: "Old seed", name: "noise_seed", type: "INT", widget: { name: "noise_seed" }, link: null })
+    const load = () => mint(structuredClone(workflow), catalog)
+    const early = repairAt(load(), 1, "1")
+    const late = repairAt(load(), 3, "3")
+    const a = load()
+    const b = load()
+    run(a, early, late)
+    run(b, late, early)
+    expect(project(b, catalog)).toEqual(project(a, catalog))
+    expect(host(project(a, catalog)).node.inputs.find((i) => i.name === "noise_seed")?.["label"]).toBeUndefined()
   })
 
   // https://github.com/Comfy-Org/comfy-multi-player/pull/315#discussion_r5092687999

@@ -738,7 +738,11 @@ function dynamicGroupFormCase(): { doc: Y.Doc; op: Op; catalog?: WidgetCatalog; 
  * definition it is refused after reading the document. The full matrix lives
  * in `test/front5168-promoted-repair-plan.test.ts`.
  */
-function promotedRepairCase(plan: unknown, code: string): { doc: Y.Doc; op: Op; catalog?: WidgetCatalog; code: string } {
+function promotedRepairCase(
+  plan: unknown,
+  code: string,
+  ids: Record<string, unknown> = {},
+): { doc: Y.Doc; op: Op; catalog?: WidgetCatalog; code: string } {
   return {
     doc: mint(baseWorkflow(), catalog),
     op: {
@@ -750,7 +754,7 @@ function promotedRepairCase(plan: unknown, code: string): { doc: Y.Doc; op: Op; 
       promoted: {
         value_index: 0,
         host_widgets_values: ["CORRUPTION"],
-        repair: { ids: {}, ...(plan === undefined ? {} : { plan }) },
+        repair: { ids, ...(plan === undefined ? {} : { plan }) },
       },
     } as unknown as Op,
     catalog,
@@ -758,8 +762,21 @@ function promotedRepairCase(plan: unknown, code: string): { doc: Y.Doc; op: Op; 
   };
 }
 const promotedRepairUnresolvedCase = () => promotedRepairCase(undefined, "promoted_repair_unresolved");
-const promotedRepairMismatchCase = () =>
-  promotedRepairCase({ declarations: [], consumed: [], skipped: [] }, "promoted_repair_mismatch");
+// A well-formed plan whose backing node is not in the definition: refused
+// after reading the document (a plan must declare at least one input).
+const promotedRepairMismatchCase = () => {
+  const minted = { input: "0f0f0f0f-0000-4000-8000-0000000000aa", links: [777] };
+  return promotedRepairCase({
+    declarations: [{
+      entry: ["999", "seed"],
+      input: { id: minted.input, name: "seed", type: "INT" },
+      links: minted.links,
+      backing: { node: "999", slot: 0, widget: "seed", create: true },
+    }],
+    consumed: [],
+    skipped: [],
+  }, "promoted_repair_mismatch", { "999.seed": minted });
+};
 
 const FIXTURE_CASES = [
   ["add_node without a catalog", catalogRequiredCase],
