@@ -326,3 +326,48 @@ describe("FRONT-5168: an incomplete or inconsistent repair is refused without a 
     expect(bytes(doc)).toBe(before)
   })
 })
+
+describe("FRONT-5168: identical repair plans agree on everything they write (PR 315 review, round 2)", () => {
+  const repairAt = (doc: Y.Doc, stamp: number, idChar: string, edit: (plan: any) => void = () => {}): Op =>
+    writeOf("complete", doc, (plan, op) => {
+      edit(plan)
+      op.op_id = idChar.repeat(32)
+      op.stamp = [stamp, ACTOR]
+      op.base_version = stamp
+      op.value = `synthetic prompt ${String(stamp)}`
+      op.promoted.host_widgets_values = [`synthetic prompt ${String(stamp)}`, ...VALUES.slice(1)]
+    })
+
+  // https://github.com/Comfy-Org/comfy-multi-player/pull/315#discussion_r5092569291
+  it("complete: the repair link takes the earliest matching repair's order stamp, whatever the arrival order", () => {
+    const connect = {
+      op: "connect", op_id: "c0".repeat(16), actor: "human:a", base_version: 2, stamp: [2, "human:a"],
+      path: ["62"], link_id: 9001, from_node: 12, from_slot: 0, to_node: 88, to_slot: 0, link_type: "MODEL",
+    } as unknown as Op
+    const seedDoc = arrive("complete")
+    const early = repairAt(seedDoc, 1, "1")
+    const late = repairAt(seedDoc, 3, "3")
+    const a = arrive("complete")
+    const b = arrive("complete")
+    applyOps(a, [early, connect, late], catalog)
+    applyOps(b, [late, connect, early], catalog)
+    expect(project(b, catalog)).toEqual(project(a, catalog))
+    const links = host(project(a, catalog)).sg.links.map((l: any) => l.id)
+    expect(links.indexOf(3040688214605077)).toBeLessThan(links.indexOf(9001))
+  })
+
+  // https://github.com/Comfy-Org/comfy-multi-player/pull/315#discussion_r5092687999
+  it("complete: an applied declaration with another label refuses the second plan, in both orders", () => {
+    const seedDoc = arrive("complete")
+    const plain = repairAt(seedDoc, 1, "1")
+    const labelled = repairAt(seedDoc, 3, "3", (plan) => { plan.declarations[0].input.label = "Seed" })
+    for (const [first, second] of [[plain, labelled], [labelled, plain]] as const) {
+      const doc = arrive("complete")
+      expect(applyOps(doc, [first], catalog).outcomes[0]?.outcome).toBe("applied")
+      const before = bytes(doc)
+      const [outcome] = applyOps(doc, [second], catalog).outcomes
+      expect(outcome?.outcome === "rejected" ? outcome.reason.code : outcome?.outcome).toBe("promoted_repair_mismatch")
+      expect(bytes(doc)).toBe(before)
+    }
+  })
+})
