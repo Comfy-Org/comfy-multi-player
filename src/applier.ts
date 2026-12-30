@@ -2417,15 +2417,19 @@ function writeRepairDeclarations(doc: Y.Doc, op: SetWidgetOp, scope: RepairScope
 function writeRepairProperties(target: Y.Map<unknown>, plan: PromotedRepairPlan): void {
   const next = structuredClone(target.get("properties") as Record<string, unknown>);
   const stored = next[REPAIR_QUARANTINE_PROPERTY];
-  const quarantine = Array.isArray(stored) ? stored.filter(isPlainRecord) : [];
-  const quarantined = new Set(quarantine
-    .map((q) => q["originalEntry"])
-    .filter(Array.isArray)
-    .map(proxyEntryKey));
-  for (const skip of plan.skipped) {
-    if (quarantined.has(proxyEntryKey(skip.entry))) continue;
-    quarantine.push(quarantineRecord(skip));
-  }
+  // A record already stored for a skipped entry (from an external document:
+  // the entry is still in proxyWidgets, so no plan wrote it) is replaced by the
+  // plan's, as reconcileMatchedRepair replaces it, so arrival order cannot
+  // decide which record survives.
+  const skips = new Map(plan.skipped.map((skip) => [proxyEntryKey(skip.entry), skip]));
+  const quarantine = (Array.isArray(stored) ? stored.filter(isPlainRecord) : []).map((record) => {
+    const original = record["originalEntry"];
+    const skip = Array.isArray(original) ? skips.get(proxyEntryKey(original)) : undefined;
+    if (skip === undefined) return record;
+    skips.delete(proxyEntryKey(original as unknown[]));
+    return quarantineRecord(skip);
+  });
+  for (const skip of skips.values()) quarantine.push(quarantineRecord(skip));
   if (quarantine.length > 0) next[REPAIR_QUARANTINE_PROPERTY] = quarantine;
   const remaining = plan.remaining ?? [];
   if (remaining.length > 0) next["proxyWidgets"] = remaining.map((entry) => [...entry]);
