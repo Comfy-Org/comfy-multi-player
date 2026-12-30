@@ -366,17 +366,29 @@ describe("FRONT-5168: identical repair plans agree on everything they write (PR 
   })
 
   // https://github.com/Comfy-Org/comfy-multi-player/pull/315#discussion_r5092687999
-  it("complete: an applied declaration with another label refuses the second plan, in both orders", () => {
-    const seedDoc = arrive("complete")
-    const plain = repairAt(seedDoc, 1, "1")
-    const labelled = repairAt(seedDoc, 3, "3", (plan) => { firstDeclaration(plan).input.label = "Seed" })
-    for (const [first, second] of [[plain, labelled], [labelled, plain]] as const) {
-      const doc = arrive("complete")
-      expect(run(doc, first).outcomes[0]?.outcome).toBe("applied")
-      const before = bytes(doc)
-      const [outcome] = run(doc, second).outcomes
-      expect(outcome?.outcome === "rejected" ? outcome.reason.code : outcome?.outcome).toBe("promoted_repair_mismatch")
-      expect(bytes(doc)).toBe(before)
-    }
-  })
+  // https://github.com/Comfy-Org/comfy-multi-player/pull/315#discussion_r5092869820
+  // Two plans that agree on the wiring but not on a label or a skip record:
+  // the earliest-stamped plan's fields win on every replica, whatever arrives first.
+  for (const [what, edit, check] of [
+    ["label", (plan: PromotedRepairPlan) => { firstDeclaration(plan).input.label = "Seed" }, (doc: Y.Doc) => {
+      const { sg, node } = host(project(doc, catalog))
+      return [sg.inputs.find((i) => i.name === "noise_seed")?.label, node.inputs.find((i) => i.name === "noise_seed")?.["label"]]
+    }],
+    ["skip record", (plan: PromotedRepairPlan) => { plan.skipped[0]!.host_value = "fixed" }, (doc: Y.Doc) =>
+      host(project(doc, catalog)).node.properties["proxyWidgetErrorQuarantine"]],
+  ] as const) {
+    it(`complete: two matching plans with a different ${what} converge on the earliest plan's, in both orders`, () => {
+      const seedDoc = arrive("complete")
+      const early = repairAt(seedDoc, 1, "1")
+      const late = repairAt(seedDoc, 3, "3", edit)
+      const a = arrive("complete")
+      const b = arrive("complete")
+      expect(run(a, early, late).outcomes.map((o) => o.outcome)).toEqual(["applied", "applied"])
+      expect(run(b, late, early).outcomes.map((o) => o.outcome)).toEqual(["applied", "lww-dropped"])
+      expect(project(b, catalog)).toEqual(project(a, catalog))
+      const alone = arrive("complete")
+      run(alone, early)
+      expect(check(b)).toEqual(check(alone))
+    })
+  }
 })
