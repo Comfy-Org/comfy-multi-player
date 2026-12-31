@@ -76,3 +76,7 @@ fix it read-side: a mixed array and an untouched legacy array have the same leng
   on the host, so a later interior edit does not reach it. This is the same order dependence A15's
   extend-from-`host_widgets_values` rule already has; the doc host applies each op once, so replicas
   still converge on one stored result.
+- A stamped host whose proxy entries back no declared input keeps A15. That covers a repair's pending
+  `remaining` entries, but it cannot tell them from an old-applier array over entries no input backs;
+  such a host takes the write as A15 did before this change. Telling them apart needs declared-layout
+  provenance stored by the repair, a stored-shape change that needs its own ADR and KA-11 analysis.

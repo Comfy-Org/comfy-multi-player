@@ -1002,6 +1002,33 @@ describe("legacy promoted controls", () => {
     expect(outcome(applyOps(doc, [steps()], catalog)).outcome).toBe("applied");
     expect(project(doc, catalog).nodes[0]?.widgets_values).toEqual([42, 50]);
   });
+  const layouts: Record<string, () => Y.Doc> = {
+    "three-element tuples": () => {
+      const wf = legacy();
+      wf.nodes[0]!.properties = { proxyWidgets: [["3", "seed", "a"], ["3", "control_after_generate", "b"], ["-1", "steps", "c"]] };
+      return mint(wf, catalog);
+    },
+    "pending-only entries": () => {
+      const wf = legacy();
+      wf.nodes[0]!.widgets_values = [42, 35];
+      wf.nodes[0]!.properties = { proxyWidgets: [["9", "preview"], ["9", "other"]] };
+      const doc = mint(wf, catalog);
+      stampsMap(doc).set(stampTargetKey(hostWrite({ widget: "seed", value: 42, value_index: 0, host_widgets_values: [42, 35] })), [0, "agent", "prior"]);
+      return doc;
+    },
+  };
+  for (const [name, setup] of Object.entries(layouts)) it(`converges and replays idempotently: ${name}`, () => {
+    const edits = [steps(), hostWrite({ widget: "seed", value: 43, old: 42, value_index: 0, host_widgets_values: [43, 35] })];
+    const forward = setup();
+    const reverse = setup();
+    for (const edit of edits) expect(outcome(applyOps(forward, [edit], catalog)).outcome).toBe("applied");
+    for (const edit of [...edits].reverse()) expect(outcome(applyOps(reverse, [edit], catalog)).outcome).toBe("applied");
+    expect(project(reverse, catalog)).toEqual(project(forward, catalog));
+    expect(project(forward, catalog).nodes[0]?.widgets_values).toEqual([43, 50]);
+    const bytes = Y.encodeStateAsUpdate(forward);
+    applyOps(forward, edits, catalog);
+    expect(Y.encodeStateAsUpdate(forward)).toEqual(bytes);
+  });
   it("normalizes a nested instance on insert", () => {
     const wf = legacy();
     const outer = { id: INNER_DEF, name: "Outer", nodes: wf.nodes, inputs: [], outputs: [], links: [] };
