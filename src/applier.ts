@@ -112,6 +112,7 @@ import {
   formIndexOf,
   storedWidgetFormOf,
   type StoredWidgetForm,
+  WIDGET_FORM_FIELD,
   WIDGET_FORM_KEY,
 } from "./widget-form.js";
 import { linkHasMissingEndpoint, remapInsertedWorkflowIds } from "./remap.js";
@@ -1070,17 +1071,42 @@ function backingAt(input: Record<string, unknown>, index: number, nodes: unknown
   return widget ? { source, widget } : undefined;
 }
 
+/** An interior node's widget order: its own `widgets_values_form` first (A24), else the pinned catalog's. */
+function interiorWidgetOrder(source: Record<string, unknown>, catalog?: WidgetCatalog): readonly string[] | undefined {
+  if (declaresWidgetForm(source)) {
+    const form = source[WIDGET_FORM_FIELD];
+    const declared = isPlainRecord(form) ? form["order"] : undefined;
+    return Array.isArray(declared) && declared.every((name) => typeof name === "string") ? declared : undefined;
+  }
+  try {
+    return widgetOrderForValues(catalogEntry(catalog, String(source.type)), source.widgets_values);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The interior widget's own value, or undefined when its position is not unique. */
 function interiorDefault(source: Record<string, unknown>, widget: string, catalog?: WidgetCatalog): unknown {
-  const order = catalogEntry(catalog, String(source.type))?.widget_order;
+  const order = interiorWidgetOrder(source, catalog);
   const at = order?.indexOf(widget) ?? -1;
-  if (at < 0 || order?.lastIndexOf(widget) !== at || !Array.isArray(source.widgets_values) || at >= source.widgets_values.length) return undefined;
-  return source.widgets_values[at];
+  if (at < 0 || order?.lastIndexOf(widget) !== at) return undefined;
+  const values = source.widgets_values;
+  if (isPlainRecord(values)) return Object.hasOwn(values, widget) ? values[widget] : undefined;
+  return Array.isArray(values) && at < values.length ? values[at] : undefined;
+}
+
+/** The one proxy entry backing `input`: by interior node + widget, or `["-1", name]`; null when not exactly one. */
+function proxyPositionOf(proxies: string[][], input: string, sourceId: string, widget: string): number | null {
+  const backs = ([id, name]: string[]) => (id === "-1" ? name === input : id === sourceId && name === widget);
+  const matches = proxies.flatMap((entry: string[], i: number) => (backs(entry) ? [i] : []));
+  return matches.length === 1 ? matches[0]! : null;
 }
 
 function positionsForHost(inputs: unknown[], nodes: unknown[], links: unknown[], proxies: string[][], values: unknown[], catalog?: WidgetCatalog) {
   const names: string[] = [];
   const ordered: unknown[] = [];
   const used = new Set<number>();
+  const positions: number[] = [];
   for (const [index, input] of inputs.entries()) {
     if (!isPlainRecord(input) || typeof input.name !== "string") return null;
     const backing = backingAt(input, index, nodes, links);
@@ -1088,19 +1114,16 @@ function positionsForHost(inputs: unknown[], nodes: unknown[], links: unknown[],
     if (!backing) continue;
     const { source, widget } = backing;
     if (names.includes(input.name)) return null;
-    const matches = proxies.flatMap(([id, name]: string[], i: number) => {
-      const match = id === "-1" ? name === input.name : id === String(source.id) && name === widget;
-      return match ? [i] : [];
-    });
-    if (matches.length !== 1 || used.has(matches[0]!)) return null;
-    const position = matches[0]!;
+    const position = proxyPositionOf(proxies, input.name, String(source.id), widget);
+    if (position === null || used.has(position)) return null;
     used.add(position);
+    positions.push(position);
     names.push(input.name);
     const value = position < values.length ? values[position] : interiorDefault(source, widget, catalog);
     if (value === undefined) return null;
     ordered.push(value);
   }
-  return { names, ordered, used };
+  return { names, ordered, used, identity: positions.every((position, i) => position === i) };
 }
 
 function legacyLayout(properties: Record<string, unknown>, values: unknown[], definition: Record<string, unknown>, catalog?: WidgetCatalog) {
@@ -1117,7 +1140,7 @@ function legacyLayout(properties: Record<string, unknown>, values: unknown[], de
   }
   const positions = positionsForHost(inputs, nodes, links, proxies, values, catalog);
   if (!positions?.names.length) return null;
-  const { names, ordered, used } = positions;
+  const { names, ordered, used, identity } = positions;
   for (const [i, originalEntry] of proxies.entries()) {
     if (!used.has(i)) quarantine.push({ originalEntry, reason: "missingSubgraphInput", attemptedAtVersion: REPAIR_QUARANTINE_VERSION,
       ...(i < values.length ? { hostValue: values[i] } : {}) });
@@ -1125,7 +1148,20 @@ function legacyLayout(properties: Record<string, unknown>, values: unknown[], de
   const next = { ...properties };
   delete next["proxyWidgets"];
   if (quarantine.length) next[REPAIR_QUARANTINE_PROPERTY] = quarantine;
-  return { names, ordered, properties: next };
+  return { names, ordered, identity, properties: next };
+}
+
+/** Every definition reachable from `subgraphs`, including ones nested under another definition's `definitions`. */
+function nestedDefinitions(subgraphs: unknown[], seen = new Set<unknown>()): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const sg of subgraphs) {
+    if (!isPlainRecord(sg) || seen.has(sg)) continue;
+    seen.add(sg);
+    out.push(sg);
+    const inner = isPlainRecord(sg["definitions"]) ? sg["definitions"]["subgraphs"] : undefined;
+    if (Array.isArray(inner)) out.push(...nestedDefinitions(inner, seen));
+  }
+  return out;
 }
 
 function normalizeInsertedHosts(graph: Record<string, unknown>, definitions: unknown[], catalog?: WidgetCatalog) {
@@ -1145,8 +1181,9 @@ function applyInsertWorkflow(doc: Y.Doc, op: InsertWorkflowOp, catalog?: WidgetC
   const wf = prepareInsertedWorkflow(op);
   const remappedDefinitions = wf["definitions"] as { subgraphs?: unknown[] } | undefined;
   const remappedSubgraphs = remappedDefinitions?.subgraphs ?? [];
-  normalizeInsertedHosts(wf, remappedSubgraphs, catalog);
-  remappedSubgraphs.filter(isPlainRecord).forEach((sg) => normalizeInsertedHosts(sg, remappedSubgraphs, catalog));
+  const allDefinitions = nestedDefinitions(remappedSubgraphs);
+  normalizeInsertedHosts(wf, allDefinitions, catalog);
+  allDefinitions.forEach((sg) => normalizeInsertedHosts(sg, allDefinitions, catalog));
 
   const nodes = nodesMap(doc);
   const links = linksMap(doc);
@@ -2772,7 +2809,11 @@ function prepareLegacyWrite(doc: Y.Doc, target: Y.Map<unknown>, current: unknown
     ? legacyLayout(properties, current, projectDefinition(definition, catalog ?? { types: {} }), catalog) : null;
   const stamped = layout?.names.some((widget) =>
     stamps.has(stampTargetKey({ ...op, widget, widget_occurrence: 0 } as SetWidgetOp))) ?? false;
-  if (stamped && current.length === promoted.hostValues.length && current.length !== proxyCount) return null;
+  if (stamped && current.length === promoted.hostValues.length) {
+    if (current.length !== proxyCount) return null;
+    // Equal counts and proxy order equals declared order: both readings agree.
+    if (layout?.identity && current.length === layout.names.length) return layout;
+  }
   if (!layout || stamped || layout.names[promoted.valueIndex] !== op.widget ||
       layout.names.length !== promoted.hostValues.length) {
     throw new OpRejectedError(

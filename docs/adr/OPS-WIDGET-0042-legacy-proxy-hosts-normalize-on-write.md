@@ -33,14 +33,18 @@ fix it read-side: a mixed array and an untouched legacy array have the same leng
 - Pair each declared input with exactly one proxy entry: through its single boundary link to the
   interior node and widget, or by name for a `["-1", name]` entry. A duplicate match, an input with
   several boundary links, or more values than entries makes the host unpairable.
-- `insert_workflow` re-lays every pairable host (root and inside definitions) in declared-input order,
-  drops `proxyWidgets` and quarantines unmatched entries with their `hostValue`. A trailing hole takes
-  the interior node's value. An unpairable host is inserted unchanged.
+- `insert_workflow` re-lays every pairable host (root, flat sibling definitions and definitions
+  nested under another definition) in declared-input order, drops `proxyWidgets` and quarantines
+  unmatched entries with their `hostValue`. A trailing hole takes the interior node's value, read by
+  its own `widgets_values_form` order when it declares one, else by the pinned catalog. An unpairable
+  host is inserted unchanged.
 - The first positional write without `repair` does the same in the write's transaction. It refuses
   with `promoted_repair_mismatch` and no mutation when the host cannot be paired, when the write's
   widget is not at `value_index` after pairing, or when a promoted widget of the host already has a
-  stamp, unless the stamped array has exactly `host_widgets_values.length` entries and that differs
-  from the proxy count (the declared layout A15 gives an empty legacy host on its first write).
+  stamp. Two stamped layouts are unambiguous and proceed: an array of exactly
+  `host_widgets_values.length` entries that differs from the proxy count (the declared layout A15 gives
+  an empty legacy host on its first write) is written as A15; with equal counts and proxy order equal
+  to declared order, the host is normalized.
 
 ## Alternatives considered
 
@@ -63,5 +67,6 @@ fix it read-side: a mixed array and an untouched legacy array have the same leng
   bump that adopts this.
 - A host already mixed by an earlier write on the old applier is refused rather than repaired. The
   frontend keeps its `layout_drift` refusal for those hosts.
-- Known limit: a stamped legacy array whose length happens to equal the declared count and differ
-  from the proxy count is treated as declared-order, as A15 treats it today.
+- Known limits: a stamped legacy array whose length happens to equal the declared count and differ
+  from the proxy count is treated as declared-order, as A15 treats it today. An empty legacy host whose
+  proxy count equals its declared count but in another order is refused after its first write.
