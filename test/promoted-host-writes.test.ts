@@ -977,8 +977,30 @@ describe("legacy promoted controls", () => {
     expect(outcome(applyOps(doc, [steps()], catalog)).outcome).toBe("applied");
     const before = Y.encodeStateAsUpdate(doc);
     const wrong = hostWrite({ widget: "seed", value: 43, old: 50, value_index: 1, host_widgets_values: [42, 43] });
-    expect(outcome(applyOps(doc, [wrong], catalog))).toMatchObject({ reason: { code: "promoted_repair_mismatch" } });
+    const good = hostWrite({ widget: "seed", value: 44, old: 42, value_index: 0, host_widgets_values: [44, 50] });
+    const res = applyOps(doc, [wrong, good], catalog);
+    expect(outcome(res)).toMatchObject({ reason: { code: "promoted_repair_mismatch" } });
+    expect(outcome(res, 1)).toMatchObject({ op_id: good.op_id, reason: { code: "batch_aborted" } });
     expect(Y.encodeStateAsUpdate(doc)).toEqual(before);
+    expect(appliedMap(doc).has(wrong.op_id) || appliedMap(doc).has(good.op_id)).toBe(false);
+  });
+  it("normalizes three-element proxy tuples", () => {
+    const wf = legacy();
+    wf.nodes[0]!.properties = { proxyWidgets: [["3", "seed", "a"], ["3", "control_after_generate", "b"], ["-1", "steps", "c"]] };
+    const doc = mint(wf, catalog);
+    expect(outcome(applyOps(doc, [steps()], catalog)).outcome).toBe("applied");
+    const host = project(doc, catalog).nodes[0]!;
+    expect(host.widgets_values).toEqual([42, 50]);
+    expect(host.properties).toMatchObject({ proxyWidgetErrorQuarantine: [{ originalEntry: ["3", "control_after_generate", "b"] }] });
+  });
+  it("keeps writing a stamped declared-order host whose proxy entries are only pending ones", () => {
+    const wf = legacy();
+    wf.nodes[0]!.widgets_values = [42, 35];
+    wf.nodes[0]!.properties = { proxyWidgets: [["9", "preview"], ["9", "other"]] };
+    const doc = mint(wf, catalog);
+    stampsMap(doc).set(stampTargetKey(hostWrite({ widget: "seed", value: 42, value_index: 0, host_widgets_values: [42, 35] })), [0, "agent", "prior"]);
+    expect(outcome(applyOps(doc, [steps()], catalog)).outcome).toBe("applied");
+    expect(project(doc, catalog).nodes[0]?.widgets_values).toEqual([42, 50]);
   });
   it("normalizes a nested instance on insert", () => {
     const wf = legacy();
