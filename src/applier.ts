@@ -1140,6 +1140,20 @@ function declaredWidgetNames(definition: Record<string, unknown>): string[] | nu
   return names;
 }
 
+/** Does any declared widget input have a proxy entry that backs it? */
+function pairsAnyDeclaredInput(proxies: unknown[], definition: Record<string, unknown>): boolean {
+  const { inputs, nodes, links } = definition;
+  if (!Array.isArray(inputs) || !Array.isArray(nodes) || !Array.isArray(links)) return false;
+  const tuples = proxies.filter((entry): entry is string[] =>
+    Array.isArray(entry) && entry.every((part) => typeof part === "string"));
+  return inputs.some((input, index) => {
+    if (!isPlainRecord(input) || typeof input.name !== "string") return false;
+    const backing = backingAt(input, index, nodes, links);
+    return !!backing && tuples.some(([id, name]) =>
+      id === "-1" ? name === input.name : id === String(backing.source.id) && name === backing.widget);
+  });
+}
+
 function legacyLayout(properties: Record<string, unknown>, values: unknown[], definition: Record<string, unknown>, catalog?: WidgetCatalog) {
   const proxies = properties["proxyWidgets"];
   const inputs = definition["inputs"];
@@ -1150,7 +1164,8 @@ function legacyLayout(properties: Record<string, unknown>, values: unknown[], de
       !Array.isArray(inputs) || !Array.isArray(nodes) || !Array.isArray(links) || !Array.isArray(prior)) return null;
   const quarantine: unknown[] = [...prior];
   for (const tuple of proxies) {
-    if (!Array.isArray(tuple) || tuple.length !== 2 || !tuple.every((part) => typeof part === "string")) return null;
+    if (!Array.isArray(tuple) || (tuple.length !== 2 && tuple.length !== 3) ||
+        !tuple.every((part) => typeof part === "string")) return null;
   }
   const positions = positionsForHost(inputs, nodes, links, proxies, values, catalog);
   if (!positions?.names.length) return null;
@@ -2834,7 +2849,8 @@ function prepareLegacyWrite(doc: Y.Doc, target: Y.Map<unknown>, current: unknown
     stamps.has(stampTargetKey({ ...op, widget, widget_occurrence: 0 } as SetWidgetOp)));
   const layout = legacyLayout(properties, current, definition, catalog);
   if (stamped && current.length === declared.length) {
-    if (current.length !== proxyCount) return null;
+    // Entries no declared input pairs with are pending (a repair's `remaining`), not a positional layout.
+    if (current.length !== proxyCount || !pairsAnyDeclaredInput(properties.proxyWidgets, definition)) return null;
     // Equal counts and proxy order equals declared order: both readings agree.
     if (layout?.identity) return layout;
   }
