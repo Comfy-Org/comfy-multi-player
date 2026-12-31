@@ -38,7 +38,9 @@ fix it read-side: a mixed array and an untouched legacy array have the same leng
   unmatched entries with their `hostValue`. A trailing hole takes the interior node's value, read by
   its own `widgets_values_form` order when it declares one, else by the pinned catalog. An unpairable
   host is inserted unchanged.
-- The first positional write without `repair` does the same in the write's transaction. It refuses
+- The first positional write without `repair` does the same in the write's transaction. It needs
+  the pinned catalog to project the definition; a catalog-free write, an empty `proxyWidgets` list
+  and an empty host array keep A15. It refuses
   with `promoted_repair_mismatch` and no mutation when the host cannot be paired, when the write's
   widget is not at `value_index` after pairing, or when a promoted widget of the host already has a
   stamp. Two stamped layouts are unambiguous and proceed: an array of exactly
@@ -70,3 +72,7 @@ fix it read-side: a mixed array and an untouched legacy array have the same leng
 - Known limits: a stamped legacy array whose length happens to equal the declared count and differ
   from the proxy count is treated as declared-order, as A15 treats it today. An empty legacy host whose
   proxy count equals its declared count but in another order is refused after its first write.
+- A trailing hole is filled from the interior value at the time of the first write and then stored
+  on the host, so a later interior edit does not reach it. This is the same order dependence A15's
+  extend-from-`host_widgets_values` rule already has; the doc host applies each op once, so replicas
+  still converge on one stored result.

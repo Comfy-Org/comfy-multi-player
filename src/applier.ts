@@ -1126,6 +1126,20 @@ function positionsForHost(inputs: unknown[], nodes: unknown[], links: unknown[],
   return { names, ordered, used, identity: positions.every((position, i) => position === i) };
 }
 
+/** Declared promoted widget inputs in order, or null when an input's backing is ambiguous. */
+function declaredWidgetNames(definition: Record<string, unknown>): string[] | null {
+  const { inputs, nodes, links } = definition;
+  if (!Array.isArray(inputs) || !Array.isArray(nodes) || !Array.isArray(links)) return null;
+  const names: string[] = [];
+  for (const [index, input] of inputs.entries()) {
+    if (!isPlainRecord(input) || typeof input.name !== "string") return null;
+    const backing = backingAt(input, index, nodes, links);
+    if (backing === null) return null;
+    if (backing) names.push(input.name);
+  }
+  return names;
+}
+
 function legacyLayout(properties: Record<string, unknown>, values: unknown[], definition: Record<string, unknown>, catalog?: WidgetCatalog) {
   const proxies = properties["proxyWidgets"];
   const inputs = definition["inputs"];
@@ -2801,26 +2815,30 @@ function requirePromotedFormAgreement(
 function prepareLegacyWrite(doc: Y.Doc, target: Y.Map<unknown>, current: unknown, op: SetWidgetOp,
   promoted: ParsedPromotedHostWrite, stamps: Y.Map<unknown>, catalog?: WidgetCatalog) {
   const properties = target.get("properties");
-  if (promoted.repair || !isPlainRecord(properties) || !Array.isArray(properties.proxyWidgets) ||
-      !Array.isArray(current) || !current.length) return null;
+  // Pairing needs the pinned catalog (it projects the definition); a catalog-free write keeps A15.
+  if (promoted.repair || !catalog || !isPlainRecord(properties) || !Array.isArray(properties.proxyWidgets) ||
+      !properties.proxyWidgets.length || !Array.isArray(current) || !current.length) return null;
   const proxyCount = properties.proxyWidgets.length;
-  const definition = resolveDefinition(doc, String(target.get("type")));
-  const layout = definition
-    ? legacyLayout(properties, current, projectDefinition(definition, catalog ?? { types: {} }), catalog) : null;
-  const stamped = layout?.names.some((widget) =>
-    stamps.has(stampTargetKey({ ...op, widget, widget_occurrence: 0 } as SetWidgetOp))) ?? false;
-  if (stamped && current.length === promoted.hostValues.length) {
-    if (current.length !== proxyCount) return null;
-    // Equal counts and proxy order equals declared order: both readings agree.
-    if (layout?.identity && current.length === layout.names.length) return layout;
-  }
-  if (!layout || stamped || layout.names[promoted.valueIndex] !== op.widget ||
-      layout.names.length !== promoted.hostValues.length) {
+  const raw = resolveDefinition(doc, String(target.get("type")));
+  const definition = raw ? projectDefinition(raw, catalog) : null;
+  const declared = definition ? declaredWidgetNames(definition) : null;
+  const refuse = (): never => {
     throw new OpRejectedError(
       "promoted_repair_mismatch",
       `set_widget: cannot pair legacy proxyWidgets values with the declared inputs of node ${String(target.get("id"))} (ADR-OPS-WIDGET-0042)`,
     );
+  };
+  if (!definition || !declared || declared[promoted.valueIndex] !== op.widget ||
+      declared.length !== promoted.hostValues.length) return refuse();
+  const stamped = declared.some((widget) =>
+    stamps.has(stampTargetKey({ ...op, widget, widget_occurrence: 0 } as SetWidgetOp)));
+  const layout = legacyLayout(properties, current, definition, catalog);
+  if (stamped && current.length === declared.length) {
+    if (current.length !== proxyCount) return null;
+    // Equal counts and proxy order equals declared order: both readings agree.
+    if (layout?.identity) return layout;
   }
+  if (!layout || stamped) return refuse();
   return layout;
 }
 
