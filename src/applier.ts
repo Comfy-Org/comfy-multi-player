@@ -112,6 +112,7 @@ import {
   formIndexOf,
   storedWidgetFormOf,
   type StoredWidgetForm,
+  WIDGET_FORM_FIELD,
   WIDGET_FORM_KEY,
 } from "./widget-form.js";
 import { linkHasMissingEndpoint, remapInsertedWorkflowIds } from "./remap.js";
@@ -1056,10 +1057,162 @@ function prepareInsertedWorkflow(op: InsertWorkflowOp): Record<string, unknown> 
   ) as unknown as Record<string, unknown>;
 }
 
+function backingAt(input: Record<string, unknown>, index: number, nodes: unknown[], links: unknown[]) {
+  const ids = input.linkIds;
+  if (!Array.isArray(ids) || !ids.length) return undefined;
+  if (ids.length !== 1) return null;
+  const link = links.find((item: unknown) => isPlainRecord(item) && item.id === ids[0]) as unknown;
+  if (!isPlainRecord(link) || link.origin_id !== -10 || link.origin_slot !== index || typeof link.target_slot !== "number") return null;
+  const source = nodes.find((item: unknown) => isPlainRecord(item) && String(item.id) === String(link.target_id)) as unknown;
+  if (!isPlainRecord(source) || !Array.isArray(source.inputs)) return null;
+  const slot = slotRecord(source.inputs[link.target_slot]);
+  if (!slot) return null;
+  const widget = slotWidgetName(slot);
+  return widget ? { source, widget } : undefined;
+}
+
+/** An interior node's widget order: its own `widgets_values_form` first (A24), else the pinned catalog's. */
+function interiorWidgetOrder(source: Record<string, unknown>, catalog?: WidgetCatalog): readonly string[] | undefined {
+  if (declaresWidgetForm(source)) {
+    const form = source[WIDGET_FORM_FIELD];
+    const declared = isPlainRecord(form) ? form["order"] : undefined;
+    return Array.isArray(declared) && declared.every((name) => typeof name === "string") ? declared : undefined;
+  }
+  try {
+    return widgetOrderForValues(catalogEntry(catalog, String(source.type)), source.widgets_values);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The interior widget's own value, or undefined when its position is not unique. */
+function interiorDefault(source: Record<string, unknown>, widget: string, catalog?: WidgetCatalog): unknown {
+  const order = interiorWidgetOrder(source, catalog);
+  const at = order?.indexOf(widget) ?? -1;
+  if (at < 0 || order?.lastIndexOf(widget) !== at) return undefined;
+  const values = source.widgets_values;
+  if (isPlainRecord(values)) return Object.hasOwn(values, widget) ? values[widget] : undefined;
+  return Array.isArray(values) && at < values.length ? values[at] : undefined;
+}
+
+/** The one proxy entry backing `input`: by interior node + widget, or `["-1", name]`; null when not exactly one. */
+function proxyPositionOf(proxies: string[][], input: string, sourceId: string, widget: string): number | null {
+  const backs = ([id, name]: string[]) => (id === "-1" ? name === input : id === sourceId && name === widget);
+  const matches = proxies.flatMap((entry: string[], i: number) => (backs(entry) ? [i] : []));
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+function positionsForHost(inputs: unknown[], nodes: unknown[], links: unknown[], proxies: string[][], values: unknown[], catalog?: WidgetCatalog) {
+  const names: string[] = [];
+  const ordered: unknown[] = [];
+  const used = new Set<number>();
+  const positions: number[] = [];
+  for (const [index, input] of inputs.entries()) {
+    if (!isPlainRecord(input) || typeof input.name !== "string") return null;
+    const backing = backingAt(input, index, nodes, links);
+    if (backing === null) return null;
+    if (!backing) continue;
+    const { source, widget } = backing;
+    if (names.includes(input.name)) return null;
+    const position = proxyPositionOf(proxies, input.name, String(source.id), widget);
+    if (position === null || used.has(position)) return null;
+    used.add(position);
+    positions.push(position);
+    names.push(input.name);
+    const value = position < values.length ? values[position] : interiorDefault(source, widget, catalog);
+    if (value === undefined) return null;
+    ordered.push(value);
+  }
+  return { names, ordered, used, identity: positions.every((position, i) => position === i) };
+}
+
+/** Declared promoted widget inputs in order, or null when an input's backing is ambiguous. */
+function declaredWidgetNames(definition: Record<string, unknown>): string[] | null {
+  const { inputs, nodes, links } = definition;
+  if (!Array.isArray(inputs) || !Array.isArray(nodes) || !Array.isArray(links)) return null;
+  const names: string[] = [];
+  for (const [index, input] of inputs.entries()) {
+    if (!isPlainRecord(input) || typeof input.name !== "string") return null;
+    const backing = backingAt(input, index, nodes, links);
+    if (backing === null) return null;
+    if (backing) names.push(input.name);
+  }
+  return names;
+}
+
+/** Does any declared widget input have a proxy entry that backs it? */
+function pairsAnyDeclaredInput(proxies: unknown[], definition: Record<string, unknown>): boolean {
+  const { inputs, nodes, links } = definition;
+  if (!Array.isArray(inputs) || !Array.isArray(nodes) || !Array.isArray(links)) return false;
+  const tuples = proxies.filter((entry): entry is string[] =>
+    Array.isArray(entry) && entry.every((part) => typeof part === "string"));
+  return inputs.some((input, index) => {
+    if (!isPlainRecord(input) || typeof input.name !== "string") return false;
+    const backing = backingAt(input, index, nodes, links);
+    return !!backing && tuples.some(([id, name]) =>
+      id === "-1" ? name === input.name : id === String(backing.source.id) && name === backing.widget);
+  });
+}
+
+function legacyLayout(properties: Record<string, unknown>, values: unknown[], definition: Record<string, unknown>, catalog?: WidgetCatalog) {
+  const proxies = properties["proxyWidgets"];
+  const inputs = definition["inputs"];
+  const nodes = definition["nodes"];
+  const links = definition["links"];
+  const prior = properties[REPAIR_QUARANTINE_PROPERTY] ?? [];
+  if (!Array.isArray(proxies) || !proxies.length || values.length > proxies.length ||
+      !Array.isArray(inputs) || !Array.isArray(nodes) || !Array.isArray(links) || !Array.isArray(prior)) return null;
+  const quarantine: unknown[] = [...prior];
+  for (const tuple of proxies) {
+    if (!Array.isArray(tuple) || (tuple.length !== 2 && tuple.length !== 3) ||
+        !tuple.every((part) => typeof part === "string")) return null;
+  }
+  const positions = positionsForHost(inputs, nodes, links, proxies, values, catalog);
+  if (!positions?.names.length) return null;
+  const { names, ordered, used, identity } = positions;
+  for (const [i, originalEntry] of proxies.entries()) {
+    if (!used.has(i)) quarantine.push({ originalEntry, reason: "missingSubgraphInput", attemptedAtVersion: REPAIR_QUARANTINE_VERSION,
+      ...(i < values.length ? { hostValue: values[i] } : {}) });
+  }
+  const next = { ...properties };
+  delete next["proxyWidgets"];
+  if (quarantine.length) next[REPAIR_QUARANTINE_PROPERTY] = quarantine;
+  return { names, ordered, identity, properties: next };
+}
+
+/** Every definition reachable from `subgraphs`, including ones nested under another definition's `definitions`. */
+function nestedDefinitions(subgraphs: unknown[], seen = new Set<unknown>()): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const sg of subgraphs) {
+    if (!isPlainRecord(sg) || seen.has(sg)) continue;
+    seen.add(sg);
+    out.push(sg);
+    const inner = isPlainRecord(sg["definitions"]) ? sg["definitions"]["subgraphs"] : undefined;
+    if (Array.isArray(inner)) out.push(...nestedDefinitions(inner, seen));
+  }
+  return out;
+}
+
+function normalizeInsertedHosts(graph: Record<string, unknown>, definitions: unknown[], catalog?: WidgetCatalog) {
+  if (!Array.isArray(graph.nodes)) return;
+  for (const node of graph.nodes as unknown[]) {
+    if (!isPlainRecord(node) || !isPlainRecord(node.properties) || !node.properties.proxyWidgets || !Array.isArray(node.widgets_values) || !node.widgets_values.length || declaresWidgetForm(node)) continue;
+    const definition = definitions.find((item) => isPlainRecord(item) && item.id === node.type);
+    if (!isPlainRecord(definition)) continue;
+    const layout = legacyLayout(node.properties, node.widgets_values, definition, catalog);
+    if (!layout) continue;
+    node.properties = layout.properties;
+    node.widgets_values = layout.ordered;
+  }
+}
+
 function applyInsertWorkflow(doc: Y.Doc, op: InsertWorkflowOp, catalog?: WidgetCatalog): SuccessfulOutcome {
   const wf = prepareInsertedWorkflow(op);
   const remappedDefinitions = wf["definitions"] as { subgraphs?: unknown[] } | undefined;
   const remappedSubgraphs = remappedDefinitions?.subgraphs ?? [];
+  const allDefinitions = nestedDefinitions(remappedSubgraphs);
+  normalizeInsertedHosts(wf, allDefinitions, catalog);
+  allDefinitions.forEach((sg) => normalizeInsertedHosts(sg, allDefinitions, catalog));
 
   const nodes = nodesMap(doc);
   const links = linksMap(doc);
@@ -2662,6 +2815,50 @@ function requirePromotedFormAgreement(
 }
 
 /**
+ * A legacy host (`properties.proxyWidgets` present, no repair plan) stores
+ * `widgets_values` positionally over its proxy entries, not over the declared
+ * promoted inputs (#316, ADR-OPS-WIDGET-0042). Before the first positional
+ * write, re-lay the array in declared-input order and drop `proxyWidgets`.
+ *
+ * A host whose promoted widgets already carry a stamp was written by A15 in
+ * declared order. When its length equals `host_widgets_values` and differs
+ * from the proxy count, that layout is unambiguous and the write proceeds as
+ * A15 (this is the shape an empty legacy host takes after its first write).
+ * Any other stamped or unpairable host is refused with no write: the stored
+ * array may mix both layouts, and a guess would move a value to another widget.
+ */
+function prepareLegacyWrite(doc: Y.Doc, target: Y.Map<unknown>, current: unknown, op: SetWidgetOp,
+  promoted: ParsedPromotedHostWrite, stamps: Y.Map<unknown>, catalog?: WidgetCatalog) {
+  const properties = target.get("properties");
+  // Pairing needs the pinned catalog (it projects the definition); a catalog-free write keeps A15.
+  if (promoted.repair || !catalog || !isPlainRecord(properties) || !Array.isArray(properties.proxyWidgets) ||
+      !properties.proxyWidgets.length || !Array.isArray(current) || !current.length) return null;
+  const proxyCount = properties.proxyWidgets.length;
+  const raw = resolveDefinition(doc, String(target.get("type")));
+  const definition = raw ? projectDefinition(raw, catalog) : null;
+  const declared = definition ? declaredWidgetNames(definition) : null;
+  const refuse = (): never => {
+    throw new OpRejectedError(
+      "promoted_repair_mismatch",
+      `set_widget: cannot pair legacy proxyWidgets values with the declared inputs of node ${String(target.get("id"))} (ADR-OPS-WIDGET-0042)`,
+    );
+  };
+  if (!definition || !declared || declared[promoted.valueIndex] !== op.widget ||
+      declared.length !== promoted.hostValues.length) return refuse();
+  const stamped = declared.some((widget) =>
+    stamps.has(stampTargetKey({ ...op, widget, widget_occurrence: 0 } as SetWidgetOp)));
+  const layout = legacyLayout(properties, current, definition, catalog);
+  if (stamped && current.length === declared.length) {
+    // Entries no declared input pairs with are pending (a repair's `remaining`), not a positional layout.
+    if (current.length !== proxyCount || !pairsAnyDeclaredInput(properties.proxyWidgets, definition)) return null;
+    // Equal counts and proxy order equals declared order: both readings agree.
+    if (layout?.identity) return layout;
+  }
+  if (!layout || stamped) return refuse();
+  return layout;
+}
+
+/**
  * The promoted HOST write (Amendment A15): `widgets_values[value_index] =
  * value` on the instance, stored as ONE whole-value opaque array (Amendment
  * A2 — never merged element-wise, so §1.2's positional corruption cannot
@@ -2710,7 +2907,9 @@ function applyPromotedHostWrite(
       return "applied";
     case "positional": {
       const current = target.get(OPAQUE_WIDGETS_KEY);
-      const next: unknown[] = Array.isArray(current) ? structuredClone(current) : [];
+      const layout = prepareLegacyWrite(doc, target, current, op, promoted, stamps, catalog);
+      if (layout) mset(target, "properties", layout.properties);
+      const next: unknown[] = layout?.ordered ?? (Array.isArray(current) ? structuredClone(current) : []);
       if (next.length <= promoted.valueIndex) next.push(...structuredClone(promoted.hostValues.slice(next.length)));
       writeOpaqueHostValues(target, next, promoted.valueIndex, op.value);
       mset(stamps, targetKey, key);

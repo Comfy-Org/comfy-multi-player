@@ -2647,3 +2647,17 @@ materialization over the repaired definition) in one transaction. New rejection 
 idempotent and lands even when the value loses LWW. No root, no per-node key, and no `SCHEMA_VERSION`
 bump. Guarded by `test/front5168-promoted-repair-plan.test.ts` and
 `test/front5168-promoted-repair.contract.test.ts`.
+
+## Amendment A29 — 2026-12-31 — legacy `proxyWidgets` hosts normalize on insert and first write (no schema change)
+
+Refines A15 for a host that still carries `properties.proxyWidgets` and gets a promoted write with
+no `promoted.repair`. Contract and reasoning:
+[ADR-OPS-WIDGET-0042](adr/OPS-WIDGET-0042-legacy-proxy-hosts-normalize-on-write.md). Such a host
+stores `widgets_values` positionally over its proxy entries, while A15 writes `value_index` in
+declared-input order, so a write landed on the wrong widget (issue #316). `insert_workflow` and the
+first positional write now re-lay the array in declared-input order, drop `proxyWidgets` and
+quarantine unmatched entries in `proxyWidgetErrorQuarantine` (with their `hostValue`). A trailing
+hole takes the interior default. A host that cannot be paired is left as is on insert; a write to it
+is refused with `promoted_repair_mismatch` and no mutation (KA-4). An empty host keeps A15's extend
+rule. No root, no per-node key, and no `SCHEMA_VERSION` bump. Guarded by the "legacy promoted
+controls" suite in `test/promoted-host-writes.test.ts` and `fixtures/session-promoted-host.session.jsonl`.
