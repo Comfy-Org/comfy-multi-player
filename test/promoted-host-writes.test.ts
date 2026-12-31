@@ -824,3 +824,93 @@ describe("op types admit the comfy-cli shapes", () => {
     expect(ops).toHaveLength(2);
   });
 });
+
+// https://github.com/Comfy-Org/comfy-multi-player/issues/316
+describe("legacy promoted controls", () => {
+  function legacy() {
+    const names = ["seed", "steps"];
+    const host = instance(57, [42, "fixed", 35]);
+    host.properties = { proxyWidgets: [["3", "seed"], ["3", "control_after_generate"], ["-1", "steps"]] };
+    const inputs = names.map((name, i) => ({ name, type: "INT", linkIds: [i + 1] }));
+    const nodes = [{ id: 3, type: "KSampler", widgets_values: [1, "randomize", 20, 1, "euler", "normal", 1],
+      inputs: names.map((name, i) => ({ name, type: "INT", widget: { name }, link: i + 1 })), outputs: [] }];
+    const links = names.map((_, i) => ({ id: i + 1, origin_id: -10, origin_slot: i, target_id: 3, target_slot: i, type: "INT" }));
+    return { ...zImage(), nodes: [host], links: [], definitions: { subgraphs: [{ id: DEF, name: "Sampler", inputs, nodes, links, outputs: [] }] } };
+  }
+  const steps = () => hostWrite({ widget: "steps", value: 50, old: 35, value_index: 1, host_widgets_values: [42, 50] });
+  it("normalizes on insertion", () => {
+    const doc = mint({ ...zImage(), nodes: [], links: [], definitions: { subgraphs: [] } }, catalog);
+    const result = applyOps(doc, [{ ...env(), op: "insert_workflow", workflow: legacy() }], catalog);
+    expect(outcome(result).outcome).toBe("applied");
+    expect(project(doc, catalog).nodes[0]?.widgets_values).toEqual([42, 35]);
+  });
+  for (const reverse of [false, true]) it("keeps a sibling edit, reverse=" + String(reverse), () => {
+    const doc = mint(legacy(), catalog);
+    const edits = [steps(), hostWrite({ widget: "seed", value: 43, old: 42, value_index: 0, host_widgets_values: [43, 35] })];
+    for (const edit of reverse ? edits.reverse() : edits) expect(outcome(applyOps(doc, [edit], catalog)).outcome).toBe("applied");
+    const host = project(mint(project(doc, catalog), catalog), catalog).nodes[0]!;
+    expect(host.widgets_values).toEqual([43, 50]);
+    expect(host.properties).toMatchObject({ proxyWidgetErrorQuarantine: [{ hostValue: "fixed" }] });
+    expect(host.properties).not.toHaveProperty("proxyWidgets");
+  });
+  it("refuses duplicate matches without any write", () => {
+    const wf = legacy();
+    wf.nodes[0]!.properties = { proxyWidgets: [["3", "seed"], ["-1", "seed"], ["3", "steps"]] };
+    const doc = mint(wf, catalog);
+    const before = Y.encodeStateAsUpdate(doc);
+    applyOps(doc, [steps()], catalog);
+    expect(Y.encodeStateAsUpdate(doc)).toEqual(before);
+  });
+  it("leaves an unresolvable host legacy on insertion", () => {
+    const wf = legacy();
+    wf.nodes[0]!.properties = { proxyWidgets: [["3", "seed"], ["-1", "seed"], ["3", "steps"]] };
+    const doc = mint({ ...zImage(), nodes: [], links: [], definitions: { subgraphs: [] } }, catalog);
+    expect(outcome(applyOps(doc, [{ ...env(), op: "insert_workflow", workflow: wf }], catalog)).outcome).toBe("applied");
+    const host = project(doc, catalog).nodes[0]!;
+    expect(host.widgets_values).toEqual([42, "fixed", 35]);
+    expect(host.properties).toHaveProperty("proxyWidgets");
+  });
+  it("fills a trailing hole with the interior default", () => {
+    const wf = legacy();
+    wf.nodes[0]!.widgets_values = [42, "fixed"];
+    const doc = mint(wf, catalog);
+    const seed = hostWrite({ widget: "seed", value: 43, value_index: 0, host_widgets_values: [43, 999] });
+    expect(outcome(applyOps(doc, [seed], catalog)).outcome).toBe("applied");
+    expect(project(doc, catalog).nodes[0]?.widgets_values).toEqual([43, 20]);
+  });
+  it("undo restores steps without moving seed or losing the extra control", () => {
+    const doc = mint(legacy(), catalog);
+    applyOps(doc, [steps()], catalog);
+    expect(project(doc, catalog).nodes[0]?.widgets_values).toEqual([42, 50]);
+    const undo = hostWrite({ widget: "steps", value: 35, old: 50, base: 2, value_index: 1, host_widgets_values: [42, 35] });
+    applyOps(doc, [undo], catalog);
+    expect(project(doc, catalog).nodes[0]?.widgets_values).toEqual([42, 35]);
+  });
+  it("refuses a previously stamped mixed layout", () => {
+    const wf = legacy();
+    wf.nodes[0]!.widgets_values = [42, 50, 35];
+    const doc = mint(wf, catalog);
+    stampsMap(doc).set(stampTargetKey(steps()), [1, "agent", "prior"]);
+    const before = Y.encodeStateAsUpdate(doc);
+    applyOps(doc, [hostWrite({ widget: "seed", value: 43, value_index: 0, host_widgets_values: [43, 50] })], catalog);
+    expect(Y.encodeStateAsUpdate(doc)).toEqual(before);
+  });
+  it("keeps writing an empty legacy host that A15 already laid out in declared order", () => {
+    const wf = legacy();
+    wf.nodes[0]!.widgets_values = [];
+    const doc = mint(wf, catalog);
+    expect(outcome(applyOps(doc, [steps()], catalog)).outcome).toBe("applied");
+    const seed = hostWrite({ widget: "seed", value: 43, old: 42, value_index: 0, host_widgets_values: [43, 50] });
+    expect(outcome(applyOps(doc, [seed], catalog)).outcome).toBe("applied");
+    expect(project(doc, catalog).nodes[0]?.widgets_values).toEqual([43, 50]);
+  });
+  it("normalizes a nested instance on insert", () => {
+    const wf = legacy();
+    const outer = { id: INNER_DEF, name: "Outer", nodes: wf.nodes, inputs: [], outputs: [], links: [] };
+    const workflow = { ...wf, nodes: [{ ...instance(58), type: INNER_DEF }], definitions: { subgraphs: [...wf.definitions.subgraphs, outer] } };
+    const doc = mint({ ...zImage(), nodes: [], links: [], definitions: { subgraphs: [] } }, catalog);
+    expect(outcome(applyOps(doc, [{ ...env(), op: "insert_workflow", workflow }], catalog)).outcome).toBe("applied");
+    const result = project(doc, catalog).definitions as typeof workflow.definitions;
+    expect(result.subgraphs.find((sg) => sg.name === "Outer")?.nodes[0]?.widgets_values).toEqual([42, 35]);
+  });
+});
