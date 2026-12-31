@@ -858,8 +858,13 @@ describe("legacy promoted controls", () => {
     wf.nodes[0]!.properties = { proxyWidgets: [["3", "seed"], ["-1", "seed"], ["3", "steps"]] };
     const doc = mint(wf, catalog);
     const before = Y.encodeStateAsUpdate(doc);
-    applyOps(doc, [steps()], catalog);
+    const bad = steps();
+    const good = hostWrite({ widget: "seed", value: 43, old: 42, value_index: 0, host_widgets_values: [43, 35] });
+    const res = applyOps(doc, [bad, good], catalog);
+    expect(outcome(res)).toMatchObject({ outcome: "rejected", reason: { code: "promoted_repair_mismatch" } });
+    expect(outcome(res, 1)).toMatchObject({ op_id: good.op_id, reason: { code: "batch_aborted" } });
     expect(Y.encodeStateAsUpdate(doc)).toEqual(before);
+    expect(appliedMap(doc).has(bad.op_id) || appliedMap(doc).has(good.op_id)).toBe(false);
   });
   it("leaves an unresolvable host legacy on insertion", () => {
     const wf = legacy();
@@ -892,8 +897,13 @@ describe("legacy promoted controls", () => {
     const doc = mint(wf, catalog);
     stampsMap(doc).set(stampTargetKey(steps()), [1, "agent", "prior"]);
     const before = Y.encodeStateAsUpdate(doc);
-    applyOps(doc, [hostWrite({ widget: "seed", value: 43, value_index: 0, host_widgets_values: [43, 50] })], catalog);
+    const bad = hostWrite({ widget: "seed", value: 43, value_index: 0, host_widgets_values: [43, 50] });
+    const good = hostWrite({ widget: "steps", value: 51, old: 50, value_index: 1, host_widgets_values: [42, 51] });
+    const res = applyOps(doc, [bad, good], catalog);
+    expect(outcome(res)).toMatchObject({ outcome: "rejected", reason: { code: "promoted_repair_mismatch" } });
+    expect(outcome(res, 1)).toMatchObject({ op_id: good.op_id, reason: { code: "batch_aborted" } });
     expect(Y.encodeStateAsUpdate(doc)).toEqual(before);
+    expect(appliedMap(doc).has(bad.op_id) || appliedMap(doc).has(good.op_id)).toBe(false);
   });
   it("keeps writing an empty legacy host that A15 already laid out in declared order", () => {
     const wf = legacy();
@@ -903,6 +913,40 @@ describe("legacy promoted controls", () => {
     const seed = hostWrite({ widget: "seed", value: 43, old: 42, value_index: 0, host_widgets_values: [43, 50] });
     expect(outcome(applyOps(doc, [seed], catalog)).outcome).toBe("applied");
     expect(project(doc, catalog).nodes[0]?.widgets_values).toEqual([43, 50]);
+  });
+  it("keeps writing an equal-count empty legacy host whose proxy order is the declared order", () => {
+    const wf = legacy();
+    wf.nodes[0]!.widgets_values = [];
+    wf.nodes[0]!.properties = { proxyWidgets: [["3", "seed"], ["3", "steps"]] };
+    const doc = mint(wf, catalog);
+    expect(outcome(applyOps(doc, [steps()], catalog)).outcome).toBe("applied");
+    const seed = hostWrite({ widget: "seed", value: 43, old: 42, value_index: 0, host_widgets_values: [43, 50] });
+    expect(outcome(applyOps(doc, [seed], catalog)).outcome).toBe("applied");
+    const host = project(doc, catalog).nodes[0]!;
+    expect(host.widgets_values).toEqual([43, 50]);
+    expect(host.properties).not.toHaveProperty("proxyWidgets");
+  });
+  it("reads a trailing hole from the interior node's declared widget form", () => {
+    const wf = legacy();
+    wf.nodes[0]!.widgets_values = [42, "fixed"];
+    const interior = wf.definitions.subgraphs[0]!.nodes[0]! as Record<string, unknown>;
+    interior.widgets_values_form = { order: ["steps", "seed", "cfg"] };
+    interior.widgets_values = [20, 1, 7];
+    const doc = mint(wf, catalog);
+    const seed = hostWrite({ widget: "seed", value: 43, value_index: 0, host_widgets_values: [43, 999] });
+    expect(outcome(applyOps(doc, [seed], catalog)).outcome).toBe("applied");
+    expect(project(doc, catalog).nodes[0]?.widgets_values).toEqual([43, 20]);
+  });
+  it("normalizes a host inside a definition nested under another definition", () => {
+    const wf = legacy();
+    const outer = { id: INNER_DEF, name: "Outer", nodes: wf.nodes, inputs: [], outputs: [], links: [],
+      definitions: { subgraphs: wf.definitions.subgraphs } };
+    const workflow = { ...wf, nodes: [{ ...instance(58), type: INNER_DEF }], definitions: { subgraphs: [outer] } };
+    const doc = mint({ ...zImage(), nodes: [], links: [], definitions: { subgraphs: [] } }, catalog);
+    expect(outcome(applyOps(doc, [{ ...env(), op: "insert_workflow", workflow }], catalog)).outcome).toBe("applied");
+    const found = JSON.stringify(project(doc, catalog).definitions);
+    expect(found).toContain('"widgets_values":[42,35]');
+    expect(found).not.toContain('"widgets_values":[42,"fixed",35]');
   });
   it("normalizes a nested instance on insert", () => {
     const wf = legacy();
