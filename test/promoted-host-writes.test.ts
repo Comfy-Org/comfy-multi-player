@@ -948,6 +948,38 @@ describe("legacy promoted controls", () => {
     expect(found).toContain('"widgets_values":[42,35]');
     expect(found).not.toContain('"widgets_values":[42,"fixed",35]');
   });
+  it("keeps A15 for an empty proxy list", () => {
+    const wf = legacy();
+    wf.nodes[0]!.widgets_values = [42, 35];
+    wf.nodes[0]!.properties = { proxyWidgets: [] };
+    const doc = mint(wf, catalog);
+    expect(outcome(applyOps(doc, [steps()], catalog)).outcome).toBe("applied");
+    expect(project(doc, catalog).nodes[0]?.widgets_values).toEqual([42, 50]);
+  });
+  it("keeps A15 for a catalog-free write", () => {
+    const doc = mint(legacy(), catalog);
+    expect(outcome(applyOps(doc, [steps()])).outcome).toBe("applied");
+  });
+  it("keeps writing a stamped declared-order host with fewer proxy entries than values", () => {
+    const wf = legacy();
+    wf.nodes[0]!.widgets_values = [];
+    wf.nodes[0]!.properties = { proxyWidgets: [["3", "seed"]] };
+    const doc = mint(wf, catalog);
+    expect(outcome(applyOps(doc, [steps()], catalog)).outcome).toBe("applied");
+    const seed = hostWrite({ widget: "seed", value: 43, old: 42, value_index: 0, host_widgets_values: [43, 50] });
+    expect(outcome(applyOps(doc, [seed], catalog)).outcome).toBe("applied");
+    expect(project(doc, catalog).nodes[0]?.widgets_values).toEqual([43, 50]);
+  });
+  it("refuses a stamped write whose widget is not at value_index", () => {
+    const wf = legacy();
+    wf.nodes[0]!.widgets_values = [];
+    const doc = mint(wf, catalog);
+    expect(outcome(applyOps(doc, [steps()], catalog)).outcome).toBe("applied");
+    const before = Y.encodeStateAsUpdate(doc);
+    const wrong = hostWrite({ widget: "seed", value: 43, old: 50, value_index: 1, host_widgets_values: [42, 43] });
+    expect(outcome(applyOps(doc, [wrong], catalog))).toMatchObject({ reason: { code: "promoted_repair_mismatch" } });
+    expect(Y.encodeStateAsUpdate(doc)).toEqual(before);
+  });
   it("normalizes a nested instance on insert", () => {
     const wf = legacy();
     const outer = { id: INNER_DEF, name: "Outer", nodes: wf.nodes, inputs: [], outputs: [], links: [] };
